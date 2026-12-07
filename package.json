@@ -1,0 +1,25 @@
+{
+  "name": "alh-z-remote-backend",
+  "version": "1.0.0",
+  "description": "ALH-Z Remote single-file Node.js backend, WebRTC WebSocket signaling server, and Telegram Admin Bot",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "grammy": "^1.35.0",
+    "helmet": "^8.0.0",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  }
+}
