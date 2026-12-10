@@ -1,0 +1,2329 @@
+import http from "node:http";
+import crypto from "node:crypto";
+import express from "express";
+import cors from "cors";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import dotenv from "dotenv";
+import { WebSocketServer } from "ws";
+import { z } from "zod";
+
+dotenv.config();
+
+// ============================================================================
+// 1. CONFIGURATION (ZERO EXTERNAL DATABASE REQUIRED)
+// ============================================================================
+const PORT = Number(process.env.PORT || 8080);
+const HOST = "0.0.0.0";
+const NODE_ENV = process.env.NODE_ENV || "production";
+
+const SESSION_SECRET =
+  (process.env.SESSION_SECRET || "").trim() ||
+  crypto.createHash("sha256").update("alhz-remote-auto-session-secret-v1").digest("hex");
+
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+const TURN_HOST = (process.env.TURN_HOST || "").trim();
+const TURN_PORT = (process.env.TURN_PORT || "3478").trim();
+const TURNS_PORT = (process.env.TURNS_PORT || "5349").trim();
+const TURN_STATIC_SECRET = (process.env.TURN_STATIC_SECRET || "").trim();
+const TURN_URLS = (process.env.TURN_URLS || "")
+  .split(",")
+  .map((u) => u.trim())
+  .filter(Boolean);
+const TURN_USERNAME = (process.env.TURN_USERNAME || "").trim();
+const TURN_CREDENTIAL = (process.env.TURN_CREDENTIAL || "").trim();
+const CLOUDFLARE_TURN_KEY_ID = (process.env.CLOUDFLARE_TURN_KEY_ID || "").trim();
+const CLOUDFLARE_TURN_API_TOKEN = (process.env.CLOUDFLARE_TURN_API_TOKEN || "").trim();
+const METERED_DOMAIN = (process.env.METERED_DOMAIN || "").trim();
+const METERED_SECRET_KEY = (process.env.METERED_SECRET_KEY || "").trim();
+const STUN_URL = (process.env.STUN_URL || "stun:stun.l.google.com:19302").trim();
+
+const isDynamicTurnConfigured = Boolean(TURN_HOST && TURN_STATIC_SECRET);
+const isStaticTurnConfigured = Boolean(TURN_URLS.length > 0 && TURN_USERNAME && TURN_CREDENTIAL);
+const isCloudflareTurnConfigured = Boolean(CLOUDFLARE_TURN_KEY_ID && CLOUDFLARE_TURN_API_TOKEN);
+const isMeteredTurnConfigured = Boolean(METERED_DOMAIN && METERED_SECRET_KEY);
+const isTurnConfigured =
+  isDynamicTurnConfigured || isStaticTurnConfigured || isCloudflareTurnConfigured || isMeteredTurnConfigured;
+const PAIRING_TTL_SECONDS = 180;
+const MAX_ACTIVE_SESSIONS_PER_DEVICE = 5;
+const COMMAND_DEFAULT_TTL_MS = 35_000;
+
+function logInfo(scope, message, meta = {}) {
+  console.log(
+    JSON.stringify({
+      level: "info",
+      ts: new Date().toISOString(),
+      scope,
+      message,
+      ...meta,
+    })
+  );
+}
+
+function logError(scope, message, meta = {}) {
+  console.error(
+    JSON.stringify({
+      level: "error",
+      ts: new Date().toISOString(),
+      scope,
+      message,
+      ...meta,
+    })
+  );
+}
+
+// ============================================================================
+// 2. IN-MEMORY AUTOMATIC STORE & CRYPTOGRAPHIC HELPERS
+// ============================================================================
+const uuidSchema = z.string().uuid();
+const devicesById = new Map(); // deviceId -> device object
+const pairingTokensById = new Map(); // tokenId -> token object
+const connectionRequestsById = new Map(); // requestId -> request object
+const devicePairsById = new Map(); // pairId -> pair object
+const remoteSessionsById = new Map(); // sessionId -> session object
+const adminCommandsById = new Map(); // commandId -> command object
+const adminCommandIdempotency = new Map(); // sessionId:key -> commandId
+const adminLogsBySession = new Map(); // sessionId -> logEntry[]
+const adminSharedFilesById = new Map(); // fileId -> { id, session_id, sender_device_id, name, mime_type, size_bytes, content_base64, created_at }
+const deviceTelemetryById = new Map(); // deviceId -> latest heartbeat telemetry object
+
+const failedPairingAttempts = new Map(); // key -> { count, resetAt }
+const wsRateWindow = new Map(); // deviceId -> timestamps[]
+const deviceSockets = new Map(); // deviceId -> Set<WebSocket>
+const sessionParticipants = new Map(); // sessionId -> Set<deviceId>
+const sessionSignalCache = new Map(); // sessionId -> { offer, iceCandidates: Map<key, entry>, seq }
+const turnCache = new Map(); // cacheKey -> { servers, provider, expiresAtMs }
+
+function sha256Hex(value) {
+  return crypto.createHash("sha256").update(String(value)).digest("hex");
+}
+
+function deterministicUuid(input) {
+  const bytes = crypto.createHash("sha256").update(String(input)).digest();
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function generateSixDigitPairCode() {
+  return String(crypto.randomInt(100000, 1000000)).padStart(6, "0");
+}
+
+function signDeviceToken(deviceId, hardwareFingerprint) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    device_id: deviceId,
+    fp_hash: sha256Hex(hardwareFingerprint).slice(0, 24),
+    iat: nowSec,
+    exp: nowSec + 30 * 24 * 60 * 60, // 30 days
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(encodedPayload)
+    .digest("base64url");
+  return `${encodedPayload}.${signature}`;
+}
+
+function verifyDeviceToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [encodedPayload, providedSig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(encodedPayload)
+    .digest("base64url");
+  const a = Buffer.from(providedSig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
+    if (!parsed?.device_id || !uuidSchema.safeParse(parsed.device_id).success) return null;
+    if (parsed.exp && parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildBaseStunServers() {
+  const stunUrls = Array.from(
+    new Set([
+      STUN_URL,
+      "stun:stun.l.google.com:19302",
+      "stun:stun1.l.google.com:19302",
+      "stun:stun2.l.google.com:19302",
+      "stun:stun.cloudflare.com:3478",
+    ])
+  );
+  return [{ urls: stunUrls }];
+}
+
+function buildIceServers(deviceId) {
+  const servers = buildBaseStunServers();
+  if (isDynamicTurnConfigured) {
+    const ttlSeconds = 3600;
+    const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const username = `${expiry}:${deviceId}`;
+    const credential = crypto.createHmac("sha1", TURN_STATIC_SECRET).update(username).digest("base64");
+    servers.push({
+      urls: [
+        `turn:${TURN_HOST}:${TURN_PORT}?transport=udp`,
+        `turn:${TURN_HOST}:${TURN_PORT}?transport=tcp`,
+        `turns:${TURN_HOST}:${TURNS_PORT}?transport=tcp`,
+      ],
+      username,
+      credential,
+    });
+  }
+  if (isStaticTurnConfigured) {
+    servers.push({
+      urls: TURN_URLS,
+      username: TURN_USERNAME,
+      credential: TURN_CREDENTIAL,
+    });
+  }
+  return servers;
+}
+
+async function buildIceServersAsync(deviceId) {
+  const cached = turnCache.get(deviceId);
+  if (cached && cached.expiresAtMs > Date.now()) {
+    return cached.value;
+  }
+
+  const servers = buildIceServers(deviceId);
+  let provider = isDynamicTurnConfigured
+    ? "coturn_hmac"
+    : isStaticTurnConfigured
+      ? "env_static"
+      : "stun_only";
+
+  if (isCloudflareTurnConfigured && typeof fetch === "function") {
+    try {
+      const resp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(CLOUDFLARE_TURN_KEY_ID)}/credentials/generate-ice-servers`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${CLOUDFLARE_TURN_API_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ttl: 3600 }),
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        const cfServers = Array.isArray(data?.iceServers)
+          ? data.iceServers
+          : data?.iceServers
+            ? [data.iceServers]
+            : [];
+        for (const entry of cfServers) {
+          if (entry?.urls) servers.push(entry);
+        }
+        if (cfServers.length > 0) provider = "cloudflare_turn";
+      }
+    } catch (err) {
+      logError("turn", "Cloudflare TURN fetch failed", { error: err?.message });
+    }
+  }
+
+  if (isMeteredTurnConfigured && typeof fetch === "function") {
+    try {
+      const resp = await fetch(
+        `https://${METERED_DOMAIN}/api/v1/turn/credentials?apiKey=${encodeURIComponent(METERED_SECRET_KEY)}`,
+        { signal: AbortSignal.timeout(4500) }
+      );
+      if (resp.ok) {
+        const list = await resp.json();
+        if (Array.isArray(list)) {
+          for (const entry of list) {
+            if (entry?.urls) servers.push(entry);
+          }
+          if (list.length > 0) provider = provider === "stun_only" ? "metered_turn" : `${provider}+metered`;
+        }
+      }
+    } catch (err) {
+      logError("turn", "Metered TURN fetch failed", { error: err?.message });
+    }
+  }
+
+  const turnEntries = servers.filter((s) => {
+    const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return urls.some((u) => String(u).startsWith("turn:") || String(u).startsWith("turns:"));
+  });
+  const stunEntries = servers.filter((s) => {
+    const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return urls.some((u) => String(u).startsWith("stun:"));
+  });
+
+  const result = {
+    iceServers: servers,
+    turnConfigured: turnEntries.length > 0,
+    turnProvider: turnEntries.length > 0 ? provider : "stun_only",
+    stunCount: stunEntries.length,
+    turnCount: turnEntries.length,
+  };
+  turnCache.set(deviceId, { value: result, expiresAtMs: Date.now() + 10 * 60 * 1000 });
+  return result;
+}
+
+function checkPairingBruteForce(key) {
+  const now = Date.now();
+  const entry = failedPairingAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    return { blocked: false, remaining: 5 };
+  }
+  if (entry.count >= 5) {
+    return { blocked: true, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  return { blocked: false, remaining: 5 - entry.count };
+}
+
+function recordFailedPairingAttempt(key) {
+  const now = Date.now();
+  const entry = failedPairingAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    failedPairingAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+  } else {
+    entry.count += 1;
+    failedPairingAttempts.set(key, entry);
+  }
+}
+
+function clearFailedPairingAttempts(key) {
+  failedPairingAttempts.delete(key);
+}
+
+function sendToDeviceSockets(deviceId, envelopeObj) {
+  const sockets = deviceSockets.get(deviceId);
+  if (!sockets || sockets.size === 0) return 0;
+  const serialized = JSON.stringify(envelopeObj);
+  let delivered = 0;
+  for (const ws of sockets) {
+    if (ws.readyState === 1) {
+      ws.send(serialized);
+      delivered += 1;
+    }
+  }
+  return delivered;
+}
+
+function ensureDeviceRecord(deviceId, fallback = {}) {
+  const existing = devicesById.get(deviceId);
+  if (existing) return existing;
+  const now = new Date().toISOString();
+  const created = {
+    id: deviceId,
+    owner_id: deviceId,
+    device_name: fallback.device_name || "Android Device",
+    hardware_fingerprint: fallback.hardware_fingerprint || deviceId,
+    manufacturer: fallback.manufacturer || "Android",
+    model: fallback.model || "Smartphone",
+    android_version: fallback.android_version || "14",
+    sdk_int: fallback.sdk_int || 34,
+    app_version: fallback.app_version || "1.0.0",
+    is_online: true,
+    is_verified: true,
+    is_revoked: false,
+    last_seen_at: now,
+    created_at: now,
+    updated_at: now,
+  };
+  devicesById.set(deviceId, created);
+  return created;
+}
+
+function findActivePair(controllerDeviceId, targetDeviceId) {
+  for (const pair of devicePairsById.values()) {
+    if (
+      pair.status === "active" &&
+      pair.controller_device_id === controllerDeviceId &&
+      pair.target_device_id === targetDeviceId
+    ) {
+      return pair;
+    }
+  }
+  return null;
+}
+
+function isDevicesActivelyPaired(deviceA, deviceB) {
+  for (const pair of devicePairsById.values()) {
+    if (pair.status !== "active") continue;
+    if (
+      (pair.controller_device_id === deviceA && pair.target_device_id === deviceB) ||
+      (pair.controller_device_id === deviceB && pair.target_device_id === deviceA)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDeviceCurrentlyReachable(deviceId) {
+  if (deviceSockets.has(deviceId)) return true;
+  const dev = devicesById.get(deviceId);
+  if (!dev || !dev.is_online) return false;
+  const lastSeenMs = new Date(dev.last_seen_at || 0).getTime();
+  return Date.now() - lastSeenMs < 45_000;
+}
+
+function expireStaleCommandIfNeeded(cmd, nowMs = Date.now()) {
+  if (!cmd) return false;
+  const terminal = new Set(["SUCCEEDED", "FAILED", "REJECTED", "TIMEOUT", "CANCELLED"]);
+  if (terminal.has(cmd.execution_status)) return false;
+
+  const expiresAtMs = cmd.expires_at
+    ? new Date(cmd.expires_at).getTime()
+    : new Date(cmd.created_at).getTime() + 5 * 60 * 1000;
+  if (nowMs <= expiresAtMs) return false;
+
+  const targetOnline = isDeviceCurrentlyReachable(cmd.target_device_id);
+  const wasReceived = Boolean(cmd.received_at) || ["RECEIVED", "PROCESSING"].includes(cmd.execution_status);
+  const failedStage = !targetOnline
+    ? "DELIVERY"
+    : wasReceived
+      ? "EXECUTION"
+      : "DELIVERY_ACK";
+  const suggestedFix = !targetOnline
+    ? "Keep ALH-Z Remote open on Target phone and verify internet/WebSocket status."
+    : wasReceived
+      ? "Target acknowledged command but handler timed out; inspect Target permissions and retry."
+      : "Target did not acknowledge command; test Target Listener in Connection Diagnostics.";
+
+  cmd.execution_status = "TIMEOUT";
+  cmd.status = "timeout";
+  cmd.error_code = errCode;
+  cmd.error_message = errMsg;
+  cmd.failed_stage = failedStage;
+  cmd.suggested_fix = suggestedFix;
+  cmd.message = errMsg;
+  cmd.updated_at = new Date(nowMs).toISOString();
+
+  appendAdminActivityLog(cmd.session_id, {
+    category: "error",
+    module: cmd.module,
+    action: cmd.action,
+    status: "TIMEOUT",
+    actor_device_id: "server",
+    message: `${errCode} (${failedStage}): ${errMsg}`,
+  });
+
+  sendToDeviceSockets(cmd.controller_device_id, {
+    type: "admin_command_result",
+    session_id: cmd.session_id,
+    from_device_id: "server",
+    payload: cmd,
+  });
+  return true;
+}
+
+// Cleanup expired pairing tokens/requests, stale commands, and device heartbeats every 5s
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, token] of pairingTokensById.entries()) {
+    if (new Date(token.expires_at).getTime() + 5 * 60 * 1000 < now) {
+      pairingTokensById.delete(id);
+    }
+  }
+  for (const req of connectionRequestsById.values()) {
+    if (req.status === "pending" && new Date(req.expires_at).getTime() <= now) {
+      req.status = "expired";
+    }
+  }
+  for (const cmd of adminCommandsById.values()) {
+    expireStaleCommandIfNeeded(cmd, now);
+  }
+  for (const [sessId, cache] of sessionSignalCache.entries()) {
+    if (cache.updatedAtMs && now - cache.updatedAtMs > 120_000) {
+      sessionSignalCache.delete(sessId);
+    }
+  }
+  for (const dev of devicesById.values()) {
+    const lastSeenMs = new Date(dev.last_seen_at || 0).getTime();
+    const hasWs = deviceSockets.has(dev.id);
+    if (!hasWs && dev.is_online && now - lastSeenMs > 35_000) {
+      dev.is_online = false;
+      for (const pair of devicePairsById.values()) {
+        if (pair.status !== "active") continue;
+        const peerId =
+          pair.controller_device_id === dev.id
+            ? pair.target_device_id
+            : pair.target_device_id === dev.id
+              ? pair.controller_device_id
+              : null;
+        if (peerId) {
+          sendToDeviceSockets(peerId, {
+            type: "device_heartbeat",
+            device_id: dev.id,
+            device: dev,
+            telemetry: deviceTelemetryById.get(dev.id) || null,
+          });
+        }
+      }
+    }
+  }
+}, 5_000).unref();
+
+// ============================================================================
+// 3. EXPRESS APP, SECURITY MIDDLEWARE & DEVICE TOKEN AUTH
+// ============================================================================
+const app = express();
+app.set("trust proxy", 1);
+
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  })
+);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
+      return callback(new Error("CORS origin not permitted"));
+    },
+    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
+
+app.use(express.json({ limit: "2mb" }));
+
+const globalApiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 600,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Please slow down and try again shortly." },
+});
+
+const strictPairingLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Pairing rate limit exceeded. Wait 60 seconds before retrying." },
+});
+
+app.use("/api", globalApiLimiter);
+
+function requireDeviceAuth(req, res, next) {
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token) {
+    return res.status(401).json({ error: "Missing Bearer device token." });
+  }
+  const claims = verifyDeviceToken(token);
+  if (!claims) {
+    return res.status(401).json({ error: "Invalid or expired device token." });
+  }
+
+  const device = ensureDeviceRecord(claims.device_id, {
+    hardware_fingerprint: claims.fp_hash,
+  });
+  if (device.is_revoked) {
+    return res.status(403).json({ error: "Device has been revoked." });
+  }
+
+  req.deviceId = claims.device_id;
+  req.device = device;
+  next();
+}
+
+// ============================================================================
+// 4. HEALTH & STATUS ENDPOINTS
+// ============================================================================
+function buildHealthReport() {
+  return {
+    ok: true,
+    service: "alh-z-remote-backend",
+    architecture: "single-file-automatic",
+    environment: NODE_ENV,
+    uptimeSeconds: Math.floor(process.uptime()),
+    config: {
+      automaticMode: true,
+      turnConfigured: isTurnConfigured,
+    },
+    realtime: {
+      registeredDevices: devicesById.size,
+      connectedDevices: deviceSockets.size,
+      activePairs: [...devicePairsById.values()].filter((p) => p.status === "active").length,
+      activeSessions: [...remoteSessionsById.values()].filter((s) =>
+        ["requested", "approved", "active"].includes(s.status)
+      ).length,
+    },
+    timestamp: new Date().toISOString(),
+  };
+}
+
+app.get("/health", (_req, res) => {
+  res.status(200).json(buildHealthReport());
+});
+
+app.get("/api/status", (_req, res) => {
+  res.status(200).json(buildHealthReport());
+});
+
+app.get("/api/diagnostics/ping", requireDeviceAuth, async (req, res) => {
+  const ice = await buildIceServersAsync(req.deviceId);
+  return res.status(200).json({
+    ok: true,
+    authenticated: true,
+    device_id: req.deviceId,
+    device_registered: devicesById.has(req.deviceId),
+    ws_connected: deviceSockets.has(req.deviceId),
+    turn_configured: ice.turnConfigured,
+    turn_provider: ice.turnProvider,
+    stun_count: ice.stunCount,
+    turn_count: ice.turnCount,
+    server_time: new Date().toISOString(),
+  });
+});
+
+app.get("/api/ice-servers", requireDeviceAuth, async (req, res) => {
+  const ice = await buildIceServersAsync(req.deviceId);
+  return res.json({
+    ice_servers: ice.iceServers,
+    turn_configured: ice.turnConfigured,
+    turn_provider: ice.turnProvider,
+    stun_count: ice.stunCount,
+    turn_count: ice.turnCount,
+  });
+});
+
+// ============================================================================
+// 5. AUTOMATIC DEVICE SESSION & MANAGEMENT API
+// ============================================================================
+app.post("/api/auth/device-session", (req, res, next) => {
+  try {
+    const schema = z.object({
+      hardware_fingerprint: z.string().trim().min(8).max(128),
+      device_name: z.string().trim().min(1).max(80).default("Android Device"),
+      manufacturer: z.string().trim().min(1).max(60).default("Android"),
+      model: z.string().trim().min(1).max(80).default("Smartphone"),
+      android_version: z.string().trim().min(1).max(32).default("14"),
+      sdk_int: z.number().int().min(21).max(50).default(34),
+      app_version: z.string().trim().min(1).max(32).default("1.0.0"),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid device session payload.", details: parsed.error.flatten() });
+    }
+
+    const payload = parsed.data;
+    const deviceId = deterministicUuid(`alhz:${payload.hardware_fingerprint}`);
+    const now = new Date().toISOString();
+    const existing = devicesById.get(deviceId);
+
+    const device = {
+      id: deviceId,
+      owner_id: deviceId,
+      device_name: payload.device_name,
+      hardware_fingerprint: payload.hardware_fingerprint,
+      manufacturer: payload.manufacturer,
+      model: payload.model,
+      android_version: payload.android_version,
+      sdk_int: payload.sdk_int,
+      app_version: payload.app_version,
+      is_online: true,
+      is_verified: true,
+      is_revoked: false,
+      last_seen_at: now,
+      created_at: existing?.created_at || now,
+      updated_at: now,
+    };
+
+    devicesById.set(deviceId, device);
+    const accessToken = signDeviceToken(deviceId, payload.hardware_fingerprint);
+
+    return res.json({
+      access_token: accessToken,
+      refresh_token: "",
+      user_id: deviceId,
+      device,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/devices/me", requireDeviceAuth, (req, res) => {
+  const result = new Map();
+  if (!req.device.is_revoked) {
+    result.set(req.device.id, req.device);
+  }
+  for (const pair of devicePairsById.values()) {
+    if (pair.status !== "active") continue;
+    const peerId =
+      pair.controller_device_id === req.deviceId
+        ? pair.target_device_id
+        : pair.target_device_id === req.deviceId
+          ? pair.controller_device_id
+          : null;
+    if (peerId) {
+      const peer = devicesById.get(peerId);
+      if (peer && !peer.is_revoked) {
+        result.set(peer.id, { ...peer, is_online: deviceSockets.has(peer.id) || peer.is_online });
+      }
+    }
+  }
+  return res.json({ devices: [...result.values()] });
+});
+
+app.post("/api/devices/register", requireDeviceAuth, (req, res, next) => {
+  try {
+    const schema = z.object({
+      device_name: z.string().trim().min(1).max(80),
+      hardware_fingerprint: z.string().trim().min(8).max(128).optional(),
+      manufacturer: z.string().trim().min(1).max(60).default("Android"),
+      model: z.string().trim().min(1).max(80).default("Smartphone"),
+      android_version: z.string().trim().min(1).max(32).default("14"),
+      sdk_int: z.number().int().min(21).max(50).default(34),
+      app_version: z.string().trim().min(1).max(32).default("1.0.0"),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid device registration payload.", details: parsed.error.flatten() });
+    }
+
+    const payload = parsed.data;
+    const now = new Date().toISOString();
+    const updated = {
+      ...req.device,
+      device_name: payload.device_name,
+      hardware_fingerprint: payload.hardware_fingerprint || req.device.hardware_fingerprint,
+      manufacturer: payload.manufacturer,
+      model: payload.model,
+      android_version: payload.android_version,
+      sdk_int: payload.sdk_int,
+      app_version: payload.app_version,
+      is_online: true,
+      is_verified: true,
+      is_revoked: false,
+      last_seen_at: now,
+      updated_at: now,
+    };
+    devicesById.set(req.deviceId, updated);
+    return res.status(201).json({ device: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/devices/revoke", requireDeviceAuth, (req, res) => {
+  const schema = z.object({
+    device_id: z.string().uuid(),
+    reason: z.string().trim().max(120).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Valid device_id UUID is required." });
+
+  const { device_id, reason } = parsed.data;
+  if (device_id !== req.deviceId) {
+    return res.status(403).json({ error: "Cannot revoke another device." });
+  }
+
+  req.device.is_revoked = true;
+  req.device.is_online = false;
+  req.device.updated_at = new Date().toISOString();
+
+  for (const pair of devicePairsById.values()) {
+    if (pair.controller_device_id === device_id || pair.target_device_id === device_id) {
+      pair.status = "revoked";
+    }
+  }
+  for (const sess of remoteSessionsById.values()) {
+    if (
+      (sess.controller_device_id === device_id || sess.target_device_id === device_id) &&
+      ["requested", "approved", "active"].includes(sess.status)
+    ) {
+      sess.status = "ended";
+      sess.ended_at = new Date().toISOString();
+      sess.end_reason = reason || "device_revoked";
+    }
+  }
+
+  const sockets = deviceSockets.get(device_id);
+  if (sockets) {
+    for (const ws of sockets) ws.close(4003, "Device revoked");
+    deviceSockets.delete(device_id);
+  }
+
+  return res.json({ revoked: true, device_id });
+});
+
+app.get("/api/devices/:id/status", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.id);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid device UUID." });
+
+  const deviceId = idCheck.data;
+  const device = devicesById.get(deviceId);
+  if (!device) return res.status(404).json({ error: "Device not found." });
+
+  const authorized = deviceId === req.deviceId || isDevicesActivelyPaired(req.deviceId, deviceId);
+  if (!authorized) return res.status(403).json({ error: "Unauthorized access to device status." });
+
+  return res.json({
+    device: {
+      ...device,
+      is_online: deviceSockets.has(deviceId) || device.is_online,
+    },
+    telemetry: deviceTelemetryById.get(deviceId) || null,
+    ws_online: deviceSockets.has(deviceId),
+  });
+});
+
+app.post("/api/devices/heartbeat", requireDeviceAuth, (req, res) => {
+  const schema = z.object({
+    telemetry: z.record(z.any()).default({}),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid heartbeat payload." });
+  }
+
+  const now = new Date().toISOString();
+  req.device.is_online = true;
+  req.device.last_seen_at = now;
+  req.device.updated_at = now;
+
+  const prev = deviceTelemetryById.get(req.deviceId) || {};
+  const mergedTelemetry = {
+    ...prev,
+    ...parsed.data.telemetry,
+    deviceId: req.deviceId,
+    deviceName: req.device.device_name,
+    manufacturer: req.device.manufacturer,
+    lastSeenAt: now,
+    connectionStatus: "Online",
+  };
+  deviceTelemetryById.set(req.deviceId, mergedTelemetry);
+
+  for (const pair of devicePairsById.values()) {
+    if (pair.status !== "active") continue;
+    const peerId =
+      pair.controller_device_id === req.deviceId
+        ? pair.target_device_id
+        : pair.target_device_id === req.deviceId
+          ? pair.controller_device_id
+          : null;
+    if (peerId) {
+      sendToDeviceSockets(peerId, {
+        type: "device_heartbeat",
+        device_id: req.deviceId,
+        device: req.device,
+        telemetry: mergedTelemetry,
+      });
+    }
+  }
+
+  return res.json({
+    ok: true,
+    device: req.device,
+    telemetry: mergedTelemetry,
+    last_seen_at: now,
+  });
+});
+
+// ============================================================================
+// 6. PAIRING API (QR CODE & 6-DIGIT PAIR CODE)
+// ============================================================================
+function handleCreatePairing(req, res) {
+  const schema = z.object({
+    target_device_id: z.string().uuid().optional(),
+    method: z.enum(["qr_code", "pair_code"]).default("qr_code"),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid pairing creation payload.", details: parsed.error.flatten() });
+  }
+
+  const targetDeviceId = parsed.data.target_device_id || req.deviceId;
+  if (targetDeviceId !== req.deviceId) {
+    return res.status(403).json({ error: "Can only generate pairing credentials for this device." });
+  }
+
+  // Mark any previous unused tokens for this target device as used
+  const nowIso = new Date().toISOString();
+  for (const t of pairingTokensById.values()) {
+    if (t.target_device_id === targetDeviceId && !t.is_used) {
+      t.is_used = true;
+      t.used_at = nowIso;
+    }
+  }
+
+  const expiresAt = new Date(Date.now() + PAIRING_TTL_SECONDS * 1000);
+  const rawToken = crypto.randomBytes(24).toString("base64url");
+  const pairCode = generateSixDigitPairCode();
+  const tokenId = crypto.randomUUID();
+
+  pairingTokensById.set(tokenId, {
+    id: tokenId,
+    target_device_id: targetDeviceId,
+    target_user_id: targetDeviceId,
+    token_hash: sha256Hex(rawToken),
+    pair_code_hash: sha256Hex(pairCode),
+    method: parsed.data.method,
+    is_used: false,
+    used_at: null,
+    expires_at: expiresAt.toISOString(),
+    created_at: nowIso,
+  });
+
+  const qrPayload = JSON.stringify({
+    v: 1,
+    app: "alhz-remote",
+    token: rawToken,
+    target_device_id: targetDeviceId,
+    exp: expiresAt.getTime(),
+  });
+
+  return res.status(201).json({
+    token_id: tokenId,
+    target_device_id: targetDeviceId,
+    pair_code: pairCode,
+    qr_payload: qrPayload,
+    expires_at: expiresAt.getTime(),
+  });
+}
+
+function handleVerifyPairing(req, res) {
+  const schema = z
+    .object({
+      controller_device_id: z.string().uuid().optional(),
+      qr_token: z.string().trim().min(10).max(256).optional(),
+      pair_code: z.string().trim().regex(/^\d{6}$/).optional(),
+    })
+    .refine((v) => Boolean(v.qr_token || v.pair_code), "Provide either qr_token or pair_code.");
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid pairing verification payload.", details: parsed.error.flatten() });
+  }
+
+  const controllerDeviceId = parsed.data.controller_device_id || req.deviceId;
+  if (controllerDeviceId !== req.deviceId) {
+    return res.status(403).json({ error: "Controller device mismatch." });
+  }
+
+  const bruteKey = `${controllerDeviceId}:${req.ip}`;
+  const bruteStatus = checkPairingBruteForce(bruteKey);
+  if (bruteStatus.blocked) {
+    return res.status(429).json({
+      error: `Too many invalid pairing attempts. Retry in ${bruteStatus.retryAfterSec} seconds.`,
+    });
+  }
+
+  const { qr_token, pair_code } = parsed.data;
+  const matchField = qr_token ? "token_hash" : "pair_code_hash";
+  const digest = sha256Hex(qr_token || pair_code);
+  const nowMs = Date.now();
+
+  let matchedToken = null;
+  for (const t of pairingTokensById.values()) {
+    if (!t.is_used && new Date(t.expires_at).getTime() > nowMs && t[matchField] === digest) {
+      matchedToken = t;
+      break;
+    }
+  }
+
+  if (!matchedToken) {
+    recordFailedPairingAttempt(bruteKey);
+    return res.status(404).json({ error: "Pairing code or QR token is invalid or expired." });
+  }
+
+  if (matchedToken.target_device_id === controllerDeviceId) {
+    return res.status(400).json({ error: "Cannot pair a device with itself." });
+  }
+
+  if (findActivePair(controllerDeviceId, matchedToken.target_device_id)) {
+    return res.status(409).json({ error: "These devices are already paired and active." });
+  }
+
+  // Consume single-use token immediately
+  matchedToken.is_used = true;
+  matchedToken.used_at = new Date().toISOString();
+  clearFailedPairingAttempts(bruteKey);
+
+  const requestExpiresAt = new Date(Date.now() + 120 * 1000).toISOString();
+
+  // Deduplicate existing active pending pairing request
+  let connRequest = null;
+  for (const r of connectionRequestsById.values()) {
+    if (
+      r.controller_device_id === controllerDeviceId &&
+      r.target_device_id === matchedToken.target_device_id &&
+      r.request_type === "pairing" &&
+      r.status === "pending" &&
+      new Date(r.expires_at).getTime() > nowMs
+    ) {
+      r.pairing_token_id = matchedToken.id;
+      r.expires_at = requestExpiresAt;
+      connRequest = r;
+      break;
+    }
+  }
+
+  if (!connRequest) {
+    const reqId = crypto.randomUUID();
+    connRequest = {
+      id: reqId,
+      pairing_token_id: matchedToken.id,
+      controller_device_id: controllerDeviceId,
+      target_device_id: matchedToken.target_device_id,
+      controller_user_id: controllerDeviceId,
+      target_user_id: matchedToken.target_device_id,
+      request_type: "pairing",
+      status: "pending",
+      expires_at: requestExpiresAt,
+      responded_at: null,
+      created_at: new Date().toISOString(),
+    };
+    connectionRequestsById.set(reqId, connRequest);
+  }
+
+  const enrichedRequest = {
+    ...connRequest,
+    controller_device_name: req.device.device_name,
+    controller_user_email: req.device.model,
+  };
+
+  sendToDeviceSockets(matchedToken.target_device_id, {
+    type: "pairing_request",
+    request: enrichedRequest,
+  });
+
+  return res.status(201).json({ request: enrichedRequest });
+}
+
+function handleConfirmPairing(req, res) {
+  const schema = z.object({
+    request_id: z.string().uuid(),
+    decision: z.enum(["approved", "rejected"]),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid confirmation payload.", details: parsed.error.flatten() });
+  }
+
+  const { request_id, decision } = parsed.data;
+  const connRequest = connectionRequestsById.get(request_id);
+
+  if (!connRequest || connRequest.target_device_id !== req.deviceId || connRequest.status !== "pending") {
+    return res.status(404).json({ error: "Pending pairing request not found or already processed." });
+  }
+
+  if (new Date(connRequest.expires_at).getTime() <= Date.now()) {
+    connRequest.status = "expired";
+    return res.status(410).json({ error: "Pairing request has expired." });
+  }
+
+  connRequest.status = decision;
+  connRequest.responded_at = new Date().toISOString();
+
+  let pair = null;
+  if (decision === "approved") {
+    const tokenObj = pairingTokensById.get(connRequest.pairing_token_id);
+    const pairedVia = tokenObj?.method === "pair_code" ? "pair_code" : "qr_code";
+
+    const existing = findActivePair(connRequest.controller_device_id, connRequest.target_device_id);
+    if (existing) {
+      pair = existing;
+    } else {
+      const pairId = crypto.randomUUID();
+      pair = {
+        id: pairId,
+        controller_device_id: connRequest.controller_device_id,
+        target_device_id: connRequest.target_device_id,
+        controller_user_id: connRequest.controller_device_id,
+        target_user_id: connRequest.target_device_id,
+        status: "active",
+        paired_via: pairedVia,
+        created_at: new Date().toISOString(),
+      };
+      devicePairsById.set(pairId, pair);
+    }
+
+    // Expire any older duplicate pending pairing requests
+    for (const r of connectionRequestsById.values()) {
+      if (
+        r.id !== request_id &&
+        r.controller_device_id === connRequest.controller_device_id &&
+        r.target_device_id === connRequest.target_device_id &&
+        r.request_type === "pairing" &&
+        r.status === "pending"
+      ) {
+        r.status = "expired";
+      }
+    }
+  }
+
+  const decisionEnvelope = {
+    type: "pairing_decision",
+    request_id,
+    decision,
+    pair,
+  };
+  sendToDeviceSockets(connRequest.controller_device_id, decisionEnvelope);
+  sendToDeviceSockets(connRequest.target_device_id, decisionEnvelope);
+
+  return res.json({ status: decision, pair });
+}
+
+app.get("/api/pairing/requests/pending", requireDeviceAuth, (req, res) => {
+  const nowMs = Date.now();
+  const pending = [];
+  for (const r of connectionRequestsById.values()) {
+    if (
+      r.target_device_id === req.deviceId &&
+      r.status === "pending" &&
+      new Date(r.expires_at).getTime() > nowMs
+    ) {
+      const ctrlDev = devicesById.get(r.controller_device_id);
+      pending.push({
+        ...r,
+        controller_device_name: ctrlDev?.device_name || ctrlDev?.model || "Controller Device",
+        controller_user_email: ctrlDev?.model || "Paired Device",
+      });
+    }
+  }
+  pending.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  return res.json({ requests: pending });
+});
+
+app.post("/api/pairing/create", requireDeviceAuth, strictPairingLimiter, handleCreatePairing);
+app.post("/api/pairing/generate", requireDeviceAuth, strictPairingLimiter, handleCreatePairing);
+
+app.post("/api/pairing/verify", requireDeviceAuth, strictPairingLimiter, handleVerifyPairing);
+app.post("/api/pairing/claim", requireDeviceAuth, strictPairingLimiter, handleVerifyPairing);
+
+app.post("/api/pairing/confirm", requireDeviceAuth, handleConfirmPairing);
+app.post("/api/pairing/respond", requireDeviceAuth, handleConfirmPairing);
+
+app.get("/api/pairing/:id/status", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.id);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid pairing ID." });
+
+  const id = idCheck.data;
+  const connReq = connectionRequestsById.get(id);
+  if (connReq && (connReq.controller_device_id === req.deviceId || connReq.target_device_id === req.deviceId)) {
+    return res.json({ type: "connection_request", record: connReq });
+  }
+  const token = pairingTokensById.get(id);
+  if (token && token.target_device_id === req.deviceId) {
+    return res.json({ type: "pairing_token", record: token });
+  }
+  return res.status(404).json({ error: "Pairing record not found." });
+});
+
+app.delete("/api/pairing/:pairId", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.pairId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid pair UUID." });
+
+  const pair = devicePairsById.get(idCheck.data);
+  if (!pair || (pair.controller_device_id !== req.deviceId && pair.target_device_id !== req.deviceId)) {
+    return res.status(404).json({ error: "Device pair not found." });
+  }
+  pair.status = "revoked";
+  for (const sess of remoteSessionsById.values()) {
+    if (sess.pair_id === pair.id && ["requested", "approved", "active"].includes(sess.status)) {
+      sess.status = "ended";
+      sess.ended_at = new Date().toISOString();
+      sess.end_reason = "device_unpaired";
+    }
+  }
+  return res.json({ revoked: true });
+});
+
+// ============================================================================
+// 7. REMOTE SESSION API
+// ============================================================================
+async function handleCreateSession(req, res) {
+  const schema = z.object({
+    controller_device_id: z.string().uuid().optional(),
+    target_device_id: z.string().uuid(),
+    screen_share_enabled: z.boolean().default(true),
+    remote_control_enabled: z.boolean().default(true),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid session creation payload.", details: parsed.error.flatten() });
+  }
+
+  const controllerDeviceId = parsed.data.controller_device_id || req.deviceId;
+  const { target_device_id, screen_share_enabled, remote_control_enabled } = parsed.data;
+  if (controllerDeviceId !== req.deviceId) {
+    return res.status(403).json({ error: "Controller device mismatch." });
+  }
+  if (controllerDeviceId === target_device_id) {
+    return res.status(400).json({ error: "Controller and target devices must be distinct." });
+  }
+
+  const pair = findActivePair(controllerDeviceId, target_device_id);
+  if (!pair) {
+    return res.status(403).json({ error: "Devices are not actively paired." });
+  }
+
+  let activeCount = 0;
+  for (const s of remoteSessionsById.values()) {
+    if (s.controller_device_id === controllerDeviceId && ["requested", "approved", "active"].includes(s.status)) {
+      activeCount += 1;
+    }
+  }
+  if (activeCount >= MAX_ACTIVE_SESSIONS_PER_DEVICE) {
+    return res.status(429).json({ error: `Maximum active session limit (${MAX_ACTIVE_SESSIONS_PER_DEVICE}) reached.` });
+  }
+
+  const iceInfo = await buildIceServersAsync(req.deviceId);
+  const sessionId = crypto.randomUUID();
+  const targetDev = devicesById.get(target_device_id);
+  const session = {
+    id: sessionId,
+    pair_id: pair.id,
+    controller_device_id: controllerDeviceId,
+    target_device_id,
+    target_device_name: targetDev?.device_name || "Target Device",
+    controller_user_id: controllerDeviceId,
+    target_user_id: target_device_id,
+    status: "requested",
+    screen_share_enabled,
+    remote_control_enabled,
+    ice_mode: iceInfo.turnConfigured ? "TURN" : "STUN",
+    started_at: new Date().toISOString(),
+    ended_at: null,
+  };
+  remoteSessionsById.set(sessionId, session);
+
+  sendToDeviceSockets(target_device_id, {
+    type: "session_requested",
+    session,
+  });
+
+  return res.status(201).json({
+    session,
+    ice_servers: iceInfo.iceServers,
+    turn_configured: iceInfo.turnConfigured,
+    turn_provider: iceInfo.turnProvider,
+  });
+}
+
+function handleTerminateSession(req, res) {
+  const idCheck = uuidSchema.safeParse(req.params.id || req.params.sessionId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid session UUID." });
+
+  const sessionId = idCheck.data;
+  const session = remoteSessionsById.get(sessionId);
+  if (!session || (session.controller_device_id !== req.deviceId && session.target_device_id !== req.deviceId)) {
+    return res.status(404).json({ error: "Session not found." });
+  }
+
+  session.status = "ended";
+  session.ended_at = new Date().toISOString();
+  session.end_reason = "user_terminated";
+  sessionSignalCache.delete(sessionId);
+  sessionParticipants.delete(sessionId);
+
+  const endEnvelope = {
+    type: "session_end",
+    session_id: sessionId,
+    from_device_id: "server",
+    payload: { reason: "user_terminated" },
+  };
+  sendToDeviceSockets(session.controller_device_id, endEnvelope);
+  sendToDeviceSockets(session.target_device_id, endEnvelope);
+
+  return res.json({ terminated: true, ended: true, session_id: sessionId });
+}
+
+app.post("/api/sessions/create", requireDeviceAuth, handleCreateSession);
+app.post("/api/sessions/request", requireDeviceAuth, handleCreateSession);
+
+app.get("/api/sessions", requireDeviceAuth, (req, res) => {
+  const list = [];
+  for (const s of remoteSessionsById.values()) {
+    if (s.controller_device_id === req.deviceId || s.target_device_id === req.deviceId) {
+      list.push(s);
+    }
+  }
+  list.sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime());
+  return res.json({ sessions: list.slice(0, 30) });
+});
+
+app.get("/api/sessions/:id", requireDeviceAuth, async (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.id);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid session UUID." });
+
+  const session = remoteSessionsById.get(idCheck.data);
+  if (!session || (session.controller_device_id !== req.deviceId && session.target_device_id !== req.deviceId)) {
+    return res.status(404).json({ error: "Session not found." });
+  }
+  const iceInfo = await buildIceServersAsync(req.deviceId);
+  return res.json({
+    session,
+    ice_servers: iceInfo.iceServers,
+    turn_configured: iceInfo.turnConfigured,
+    turn_provider: iceInfo.turnProvider,
+  });
+});
+
+app.post("/api/sessions/:id/terminate", requireDeviceAuth, handleTerminateSession);
+app.post("/api/sessions/:sessionId/end", requireDeviceAuth, handleTerminateSession);
+
+app.post("/api/sessions/:sessionId/consent", requireDeviceAuth, async (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.sessionId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid session UUID." });
+
+  const schema = z.object({
+    approved: z.boolean(),
+    screen_projection_consented: z.boolean().default(true),
+    accessibility_control_consented: z.boolean().default(false),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Invalid consent payload." });
+
+  const sessionId = idCheck.data;
+  const session = remoteSessionsById.get(sessionId);
+  if (!session || session.target_device_id !== req.deviceId) {
+    return res.status(404).json({ error: "Target session not found." });
+  }
+
+  const nextStatus = parsed.data.approved ? "approved" : "rejected";
+  session.status = nextStatus;
+  session.remote_control_enabled = parsed.data.approved && parsed.data.accessibility_control_consented;
+
+  sendToDeviceSockets(session.controller_device_id, {
+    type: "session_consent",
+    session_id: sessionId,
+    approved: parsed.data.approved,
+  });
+
+  const iceInfo = await buildIceServersAsync(req.deviceId);
+  return res.json({
+    status: nextStatus,
+    ice_servers: iceInfo.iceServers,
+    turn_configured: iceInfo.turnConfigured,
+    turn_provider: iceInfo.turnProvider,
+  });
+});
+
+app.get("/api/sessions/:sessionId/ice", requireDeviceAuth, async (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.sessionId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid session UUID." });
+
+  const session = remoteSessionsById.get(idCheck.data);
+  if (!session || (session.controller_device_id !== req.deviceId && session.target_device_id !== req.deviceId)) {
+    return res.status(403).json({ error: "Unauthorized session access." });
+  }
+  const iceInfo = await buildIceServersAsync(req.deviceId);
+  return res.json({
+    ice_servers: iceInfo.iceServers,
+    turn_configured: iceInfo.turnConfigured,
+    turn_provider: iceInfo.turnProvider,
+    stun_count: iceInfo.stunCount,
+    turn_count: iceInfo.turnCount,
+  });
+});
+
+// ============================================================================
+// 7B. IN-APP ADMIN CONTROL PANEL API (AUTHENTICATED & SESSION-SCOPED)
+// ============================================================================
+const ALLOWED_ADMIN_MODULES = new Set([
+  "device",
+  "camera",
+  "screen",
+  "touch",
+  "keyboard",
+  "apps",
+  "files",
+  "audio",
+  "sms_notifications",
+  "network",
+  "wallpaper",
+  "flashlight",
+  "notifications",
+  "permissions",
+  "commands",
+  "session",
+  "security",
+  "logs",
+]);
+
+function appendAdminActivityLog(sessionId, entry) {
+  if (!adminLogsBySession.has(sessionId)) {
+    adminLogsBySession.set(sessionId, []);
+  }
+  const list = adminLogsBySession.get(sessionId);
+  list.unshift({
+    id: crypto.randomUUID(),
+    session_id: sessionId,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  });
+  if (list.length > 150) {
+    list.length = 150;
+  }
+}
+
+function toStandardExecutionStatus(status) {
+  const s = String(status || "").toUpperCase();
+  if (s === "CREATED") return "CREATED";
+  if (["QUEUED", "PENDING", "DISPATCHED_PENDING"].includes(s)) return "QUEUED";
+  if (s === "SENT" || s === "SENDING") return "SENT";
+  if (s === "DELIVERED") return "DELIVERED";
+  if (s === "RECEIVED") return "RECEIVED";
+  if (["PROCESSING", "RUNNING", "EXECUTING", "AWAITING_CONSENT"].includes(s)) return "PROCESSING";
+  if (["SUCCEEDED", "SUCCESS"].includes(s)) return "SUCCEEDED";
+  if (["REJECTED", "DECLINED"].includes(s)) return "REJECTED";
+  if (["TIMEOUT", "EXPIRED"].includes(s)) return "TIMEOUT";
+  if (s === "CANCELLED") return "CANCELLED";
+  if (["FAILED", "UNSUPPORTED", "DENIED", "PERMISSION_REQUIRED", "TARGET_OFFLINE"].includes(s)) return "FAILED";
+  return "QUEUED";
+}
+
+function suggestedFixForError(errorCode, status) {
+  const code = String(errorCode || "").toUpperCase();
+  if (code === "TARGET_OFFLINE") return "Open ALH-Z Remote on Target device and check internet connectivity.";
+  if (code === "DELIVERY_TIMEOUT") return "Verify Target WebSocket/Background Session service is running and retry.";
+  if (code === "EXECUTION_TIMEOUT") return "Target received command but took too long; check Target permission dialogs.";
+  if (code.includes("ACCESSIBILITY")) return "Enable ALH-Z Remote Accessibility service in Target Android Settings.";
+  if (code.includes("NOTIFICATION_LISTENER")) return "Enable Notification Access for ALH-Z Remote on Target.";
+  if (code.includes("CAMERA_PERMISSION") || code.includes("MIC_PERMISSION") || code.includes("POST_NOTIF") || code.includes("BLUETOOTH_PERMISSION")) {
+    return "Grant the requested Android runtime permission on Target and try again.";
+  }
+  if (code.includes("DEVICE_OWNER")) return "App blocking requires Android Enterprise Device Owner provisioning.";
+  if (code.includes("RESTRICTED_SMS") || code.includes("AUTH_BYPASS") || code.includes("WIFI_RESTRICTION") || code.includes("CARRIER_PRIVILEGE") || code.includes("SYSTEM_PRIVILEGE")) {
+    return "Restricted by Android OS security policy; action cannot run silently on stock devices.";
+  }
+  if (String(status).toUpperCase() === "REJECTED") return "Target device owner declined the consent prompt.";
+  return "Inspect Connection Diagnostics and retry when Target is connected.";
+}
+
+app.post("/api/admin/commands", requireDeviceAuth, (req, res) => {
+  const schema = z.object({
+    command_id: z.string().uuid().optional(),
+    session_id: z.string().uuid(),
+    target_device_id: z.string().uuid(),
+    module: z.string().trim().min(1).max(32),
+    action: z.string().trim().min(1).max(64),
+    idempotency_key: z.string().trim().min(4).max(100),
+    ttl_ms: z.number().int().min(5000).max(180000).optional(),
+    params: z.record(z.any()).optional(),
+    payload: z.record(z.any()).optional(),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid admin command payload.", details: parsed.error.flatten() });
+  }
+
+  const { command_id, session_id, target_device_id, module, action, idempotency_key, ttl_ms } = parsed.data;
+  const params = parsed.data.params || parsed.data.payload || {};
+  if (!ALLOWED_ADMIN_MODULES.has(module)) {
+    return res.status(400).json({ error: `Unsupported admin module: ${module}` });
+  }
+
+  const session = remoteSessionsById.get(session_id);
+  if (!session || !["requested", "approved", "active"].includes(session.status)) {
+    return res.status(403).json({ error: "Active or approved session required for admin commands." });
+  }
+  if (session.controller_device_id !== req.deviceId || session.target_device_id !== target_device_id) {
+    return res.status(403).json({ error: "Unauthorized: device does not control this session." });
+  }
+  if (!findActivePair(req.deviceId, target_device_id)) {
+    return res.status(403).json({ error: "Devices are not actively paired." });
+  }
+
+  // Idempotency protection by session + key OR explicit command_id
+  const dedupKey = `${session_id}:${idempotency_key}`;
+  const existingCmdId = adminCommandIdempotency.get(dedupKey);
+  if (existingCmdId && adminCommandsById.has(existingCmdId)) {
+    const existing = adminCommandsById.get(existingCmdId);
+    if (!["FAILED", "TIMEOUT", "CANCELLED"].includes(existing.execution_status)) {
+      return res.status(200).json({ command: existing, deduplicated: true });
+    }
+  }
+  if (command_id && adminCommandsById.has(command_id)) {
+    const existingById = adminCommandsById.get(command_id);
+    return res.status(200).json({ command: existingById, deduplicated: true });
+  }
+
+  const commandId = command_id || crypto.randomUUID();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const effectiveTtl = ttl_ms || (
+    module === "camera" || module === "files" || module === "audio" || module === "wallpaper"
+      ? 90_000
+      : COMMAND_DEFAULT_TTL_MS
+  );
+  const expiresAtIso = new Date(nowMs + effectiveTtl).toISOString();
+  const targetReachable = isDeviceCurrentlyReachable(target_device_id);
+
+  const command = {
+    id: commandId,
+    command_id: commandId,
+    session_id,
+    device_id: target_device_id,
+    controller_device_id: req.deviceId,
+    authenticated_user_id: req.deviceId,
+    target_device_id,
+    module,
+    action,
+    command_type: `${module}.${action}`,
+    params,
+    payload: params,
+    command_payload: params,
+    permission_required: params.permission_required || "",
+    status: "queued",
+    execution_status: "QUEUED",
+    message: "Created and queued for Target device delivery",
+    error_code: targetReachable ? "" : "TARGET_OFFLINE",
+    error_message: "",
+    failed_stage: "",
+    suggested_fix: "",
+    result_data: {},
+    response_data: {},
+    created_at: nowIso,
+    queued_at: nowIso,
+    sent_at: "",
+    delivered_at: "",
+    received_at: "",
+    processing_at: "",
+    executed_at: "",
+    expires_at: expiresAtIso,
+    updated_at: nowIso,
+  };
+
+  adminCommandsById.set(commandId, command);
+  adminCommandIdempotency.set(dedupKey, commandId);
+
+  appendAdminActivityLog(session_id, {
+    category: "command",
+    module,
+    action,
+    status: "QUEUED",
+    actor_device_id: req.deviceId,
+    message: `Created & queued ${module}.${action} (${commandId})`,
+  });
+
+  const delivered = sendToDeviceSockets(target_device_id, {
+    type: "admin_command",
+    session_id,
+    from_device_id: req.deviceId,
+    payload: command,
+  });
+
+  if (delivered > 0) {
+    command.execution_status = "SENT";
+    command.status = "sent";
+    command.sent_at = new Date().toISOString();
+    command.updated_at = command.sent_at;
+    command.message = "Sent to Target WebSocket listener; awaiting delivery receipt";
+  } else if (!targetReachable) {
+    command.message = "Queued; Target WebSocket currently offline (awaiting reconnect/poll)";
+  } else {
+    command.message = "Queued; awaiting Target HTTP poll or listener delivery";
+  }
+
+  return res.status(201).json({
+    command,
+    deduplicated: false,
+    delivery: {
+      channel: delivered > 0 ? "websocket" : "http_queue",
+      delivered_sockets: delivered,
+      target_online: targetReachable,
+      warning_code: targetReachable ? "" : "TARGET_OFFLINE",
+    },
+  });
+});
+
+app.get("/api/admin/commands/pending", requireDeviceAuth, (req, res) => {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  req.device.is_online = true;
+  req.device.last_seen_at = nowIso;
+
+  const pending = [];
+  for (const cmd of adminCommandsById.values()) {
+    if (cmd.target_device_id !== req.deviceId) continue;
+    if (expireStaleCommandIfNeeded(cmd, nowMs)) continue;
+
+    if (["CREATED", "QUEUED", "SENT", "DELIVERED", "RECEIVED", "PROCESSING"].includes(cmd.execution_status)) {
+      if (cmd.execution_status === "CREATED" || cmd.execution_status === "QUEUED" || cmd.execution_status === "SENT") {
+        if (!cmd.sent_at) cmd.sent_at = nowIso;
+        cmd.execution_status = "DELIVERED";
+        cmd.status = "delivered";
+        cmd.delivered_at = nowIso;
+        cmd.updated_at = nowIso;
+        cmd.message = "Delivered to Target pending-command listener";
+      }
+      pending.push(cmd);
+    }
+  }
+  pending.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  return res.json({ commands: pending });
+});
+
+app.get("/api/admin/commands/:commandId", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.commandId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid command UUID." });
+
+  const command = adminCommandsById.get(idCheck.data);
+  if (!command || (command.controller_device_id !== req.deviceId && command.target_device_id !== req.deviceId)) {
+    return res.status(404).json({ error: "Command not found." });
+  }
+  expireStaleCommandIfNeeded(command);
+  return res.json({
+    command,
+    target_online: isDeviceCurrentlyReachable(command.target_device_id),
+  });
+});
+
+app.post("/api/admin/commands/:commandId/ack", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.commandId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid command UUID." });
+
+  const schema = z.object({
+    state: z.enum(["RECEIVED", "PROCESSING", "received", "processing"]).default("RECEIVED"),
+    message: z.string().trim().max(300).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) return res.status(400).json({ error: "Invalid ack payload." });
+
+  const command = adminCommandsById.get(idCheck.data);
+  if (!command || command.target_device_id !== req.deviceId) {
+    return res.status(404).json({ error: "Target command not found." });
+  }
+  if (["SUCCEEDED", "FAILED", "REJECTED", "TIMEOUT", "CANCELLED"].includes(command.execution_status)) {
+    return res.json({ command });
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextExec = parsed.data.state.toUpperCase() === "PROCESSING" ? "PROCESSING" : "RECEIVED";
+  if (!command.delivered_at) command.delivered_at = nowIso;
+  if (!command.received_at) command.received_at = nowIso;
+  if (nextExec === "PROCESSING" && !command.processing_at) command.processing_at = nowIso;
+  command.execution_status = nextExec;
+  command.status = nextExec.toLowerCase();
+  command.error_code = "";
+  command.message =
+    parsed.data.message ||
+    (nextExec === "PROCESSING"
+      ? `Target executing ${command.module}.${command.action}...`
+      : `Target confirmed receipt of ${command.module}.${command.action}`);
+  command.updated_at = nowIso;
+
+  sendToDeviceSockets(command.controller_device_id, {
+    type: "admin_command_result",
+    session_id: command.session_id,
+    from_device_id: req.deviceId,
+    payload: command,
+  });
+
+  return res.json({ command });
+});
+
+app.post("/api/admin/commands/:commandId/cancel", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.commandId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid command UUID." });
+
+  const command = adminCommandsById.get(idCheck.data);
+  if (!command || command.controller_device_id !== req.deviceId) {
+    return res.status(404).json({ error: "Admin command not found." });
+  }
+  if (["SUCCEEDED", "FAILED", "REJECTED", "TIMEOUT", "CANCELLED"].includes(command.execution_status)) {
+    return res.json({ command });
+  }
+
+  command.execution_status = "CANCELLED";
+  command.status = "cancelled";
+  command.message = "Cancelled by controller";
+  command.error_message = "";
+  command.updated_at = new Date().toISOString();
+
+  appendAdminActivityLog(command.session_id, {
+    category: "command",
+    module: command.module,
+    action: command.action,
+    status: "CANCELLED",
+    actor_device_id: req.deviceId,
+    message: `Cancelled ${command.module}.${command.action}`,
+  });
+
+  sendToDeviceSockets(command.target_device_id, {
+    type: "admin_command_cancel",
+    session_id: command.session_id,
+    from_device_id: req.deviceId,
+    payload: { command_id: command.id },
+  });
+
+  return res.json({ command });
+});
+
+app.post("/api/admin/commands/:commandId/result", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.commandId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid command UUID." });
+
+  const schema = z.object({
+    status: z.enum([
+      "CREATED", "QUEUED", "DELIVERED", "RECEIVED", "PROCESSING", "RUNNING",
+      "SUCCEEDED", "SUCCESS", "FAILED", "REJECTED", "TIMEOUT", "CANCELLED",
+      "pending", "queued", "delivered", "received", "processing", "executing",
+      "awaiting_consent", "success", "succeeded", "failed", "rejected", "unsupported",
+      "permission_required", "timeout", "cancelled",
+    ]),
+    message: z.string().trim().max(400).default(""),
+    error_code: z.string().trim().max(64).optional(),
+    error_message: z.string().trim().max(400).optional(),
+    result_data: z.record(z.any()).default({}),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Invalid command result payload." });
+
+  const command = adminCommandsById.get(idCheck.data);
+  if (!command || command.target_device_id !== req.deviceId) {
+    return res.status(404).json({ error: "Target command not found." });
+  }
+  if (command.execution_status === "CANCELLED") {
+    return res.json({ command });
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextExecStatus = toStandardExecutionStatus(parsed.data.status);
+  if (!command.sent_at) command.sent_at = nowIso;
+  if (!command.delivered_at) command.delivered_at = nowIso;
+  if (!command.received_at) command.received_at = nowIso;
+  if (nextExecStatus === "PROCESSING" && !command.processing_at) command.processing_at = nowIso;
+
+  command.execution_status = nextExecStatus;
+  command.status = String(parsed.data.status).toLowerCase();
+  command.message = parsed.data.message;
+  command.error_code =
+    parsed.data.error_code || (nextExecStatus === "FAILED" ? "EXECUTION_FAILED" : "");
+  command.error_message =
+    nextExecStatus === "FAILED" || nextExecStatus === "REJECTED"
+      ? (parsed.data.error_message || parsed.data.message)
+      : "";
+  if (nextExecStatus === "FAILED" || nextExecStatus === "REJECTED" || nextExecStatus === "TIMEOUT") {
+    command.failed_stage = "EXECUTION";
+    command.suggested_fix = suggestedFixForError(command.error_code, parsed.data.status);
+  } else {
+    command.failed_stage = "";
+    command.suggested_fix = "";
+  }
+  command.result_data = parsed.data.result_data;
+  command.response_data = parsed.data.result_data;
+  if (["SUCCEEDED", "FAILED", "REJECTED", "TIMEOUT", "CANCELLED"].includes(nextExecStatus)) {
+    command.executed_at = nowIso;
+  }
+  command.updated_at = nowIso;
+
+  if (parsed.data.result_data && parsed.data.result_data.deviceModel) {
+    const prevTel = deviceTelemetryById.get(req.deviceId) || {};
+    deviceTelemetryById.set(req.deviceId, { ...prevTel, ...parsed.data.result_data, lastSeenAt: command.updated_at });
+  }
+
+  appendAdminActivityLog(command.session_id, {
+    category: nextExecStatus === "FAILED" ? "error" : "operation",
+    module: command.module,
+    action: command.action,
+    status: nextExecStatus,
+    actor_device_id: req.deviceId,
+    message: parsed.data.message || `${command.module}.${command.action} -> ${nextExecStatus}`,
+  });
+
+  sendToDeviceSockets(command.controller_device_id, {
+    type: "admin_command_result",
+    session_id: command.session_id,
+    from_device_id: req.deviceId,
+    payload: command,
+  });
+
+  return res.json({ command });
+});
+
+app.get("/api/admin/sessions/:sessionId/state", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.sessionId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid session UUID." });
+
+  const sessionId = idCheck.data;
+  const session = remoteSessionsById.get(sessionId);
+  if (!session || (session.controller_device_id !== req.deviceId && session.target_device_id !== req.deviceId)) {
+    return res.status(403).json({ error: "Unauthorized session access." });
+  }
+
+  const commands = [];
+  for (const cmd of adminCommandsById.values()) {
+    if (cmd.session_id === sessionId) commands.push(cmd);
+  }
+  commands.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  const logs = adminLogsBySession.get(sessionId) || [];
+  const files = [];
+  for (const f of adminSharedFilesById.values()) {
+    if (f.session_id === sessionId) {
+      files.push({
+        id: f.id,
+        session_id: f.session_id,
+        sender_device_id: f.sender_device_id,
+        name: f.name,
+        mime_type: f.mime_type,
+        size_bytes: f.size_bytes,
+        created_at: f.created_at,
+      });
+    }
+  }
+
+  const targetDev = devicesById.get(session.target_device_id) || null;
+  const targetTelemetry = deviceTelemetryById.get(session.target_device_id) || null;
+
+  return res.json({
+    commands: commands.slice(0, 50),
+    logs: logs.slice(0, 100),
+    files,
+    target_device: targetDev
+      ? { ...targetDev, is_online: deviceSockets.has(targetDev.id) || targetDev.is_online }
+      : null,
+    target_telemetry: targetTelemetry,
+  });
+});
+
+app.post("/api/admin/sessions/:sessionId/files", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.sessionId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid session UUID." });
+
+  const sessionId = idCheck.data;
+  const session = remoteSessionsById.get(sessionId);
+  if (!session || (session.controller_device_id !== req.deviceId && session.target_device_id !== req.deviceId)) {
+    return res.status(403).json({ error: "Unauthorized session file transfer." });
+  }
+  if (!["approved", "active"].includes(session.status)) {
+    return res.status(403).json({ error: "Session is not active." });
+  }
+
+  const schema = z.object({
+    name: z.string().trim().min(1).max(160),
+    mime_type: z.string().trim().min(1).max(100).default("application/octet-stream"),
+    content_base64: z.string().min(1).max(480000),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Invalid or oversized file payload (max 350 KB)." });
+
+  const rawBuffer = Buffer.from(parsed.data.content_base64, "base64");
+  const fileId = crypto.randomUUID();
+  const record = {
+    id: fileId,
+    session_id: sessionId,
+    sender_device_id: req.deviceId,
+    name: parsed.data.name,
+    mime_type: parsed.data.mime_type,
+    size_bytes: rawBuffer.length,
+    content_base64: parsed.data.content_base64,
+    created_at: new Date().toISOString(),
+  };
+  adminSharedFilesById.set(fileId, record);
+
+  appendAdminActivityLog(sessionId, {
+    category: "file",
+    module: "files",
+    action: "file_shared",
+    status: "succeeded",
+    actor_device_id: req.deviceId,
+    message: `Authorized file shared: ${record.name} (${record.size_bytes} bytes)`,
+  });
+
+  const peerId = session.controller_device_id === req.deviceId ? session.target_device_id : session.controller_device_id;
+  sendToDeviceSockets(peerId, {
+    type: "admin_file_shared",
+    session_id: sessionId,
+    from_device_id: req.deviceId,
+    payload: {
+      id: record.id,
+      name: record.name,
+      mime_type: record.mime_type,
+      size_bytes: record.size_bytes,
+      created_at: record.created_at,
+    },
+  });
+
+  return res.status(201).json({
+    file: {
+      id: record.id,
+      session_id: record.session_id,
+      sender_device_id: record.sender_device_id,
+      name: record.name,
+      mime_type: record.mime_type,
+      size_bytes: record.size_bytes,
+      created_at: record.created_at,
+    },
+  });
+});
+
+app.get("/api/admin/files/:fileId", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.fileId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid file UUID." });
+
+  const record = adminSharedFilesById.get(idCheck.data);
+  if (!record) return res.status(404).json({ error: "Shared file not found." });
+
+  const session = remoteSessionsById.get(record.session_id);
+  if (!session || (session.controller_device_id !== req.deviceId && session.target_device_id !== req.deviceId)) {
+    return res.status(403).json({ error: "Unauthorized file download." });
+  }
+  return res.json({ file: record });
+});
+
+// Centralized Express error handlers
+app.use((_req, res) => {
+  res.status(404).json({ error: "Endpoint not found." });
+});
+
+app.use((err, _req, res, _next) => {
+  if (err?.message === "CORS origin not permitted") {
+    return res.status(403).json({ error: "Origin not permitted by CORS policy." });
+  }
+  logError("express", "Unhandled route error", { error: err?.message });
+  return res.status(500).json({ error: "Internal server error." });
+});
+
+// ============================================================================
+// 8. WEBSOCKET SIGNALING SERVER (SHARED HTTP SERVER & PORT)
+// ============================================================================
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 1024 * 1024 });
+
+const wsMessageSchema = z.object({
+  type: z.enum([
+    "ping",
+    "session_join",
+    "session_leave",
+    "offer",
+    "sdp_offer",
+    "answer",
+    "sdp_answer",
+    "ice_candidate",
+    "ice_restart",
+    "renegotiate_request",
+    "session_end",
+    "connection_status",
+    "admin_command",
+    "admin_command_ack",
+    "admin_command_result",
+    "admin_command_cancel",
+  ]),
+  session_id: z.string().uuid().optional(),
+  target_device_id: z.string().uuid().optional(),
+  seq: z.number().int().nonnegative().optional(),
+  ts: z.number().optional(),
+  payload: z.record(z.any()).optional(),
+});
+
+function getOrCreateSignalCache(sessionId) {
+  let cache = sessionSignalCache.get(sessionId);
+  if (!cache) {
+    cache = {
+      offer: null, // { fromDeviceId, sdp, type, createdAtMs }
+      iceCandidates: new Map(), // dedupKey -> { fromDeviceId, payload, seq, createdAtMs }
+      seqCounter: 0,
+      updatedAtMs: Date.now(),
+    };
+    sessionSignalCache.set(sessionId, cache);
+  }
+  cache.updatedAtMs = Date.now();
+  return cache;
+}
+
+function sendSignalingError(ws, code, message, sessionId = null) {
+  try {
+    ws.send(
+      JSON.stringify({
+        type: "signaling_error",
+        code,
+        message,
+        session_id: sessionId,
+        ts: Date.now(),
+      })
+    );
+  } catch {
+    // Ignore write failure on closing socket
+  }
+}
+
+wss.on("connection", (ws, req) => {
+  ws.isAlive = true;
+  ws.joinedSessions = new Set();
+
+  ws.on("pong", () => {
+    ws.isAlive = true;
+  });
+
+  ws.on("error", (err) => {
+    logError("ws", "Socket error", { deviceId: ws.deviceId, error: err.message });
+  });
+
+  try {
+    const reqUrl = new URL(req.url || "/", "http://localhost");
+    const queryToken = reqUrl.searchParams.get("token");
+    const headerAuth = req.headers.authorization || "";
+    const bearerToken = headerAuth.startsWith("Bearer ") ? headerAuth.slice(7).trim() : null;
+    const token = queryToken || bearerToken;
+    const deviceId = reqUrl.searchParams.get("device_id");
+
+    const claims = verifyDeviceToken(token);
+    if (!claims || !deviceId || claims.device_id !== deviceId) {
+      ws.close(4003, "Unauthorized device socket");
+      return;
+    }
+
+    const device = ensureDeviceRecord(deviceId, { hardware_fingerprint: claims.fp_hash });
+    if (device.is_revoked) {
+      ws.close(4003, "Revoked device");
+      return;
+    }
+
+    ws.deviceId = deviceId;
+    device.is_online = true;
+    device.last_seen_at = new Date().toISOString();
+
+    if (!deviceSockets.has(deviceId)) deviceSockets.set(deviceId, new Set());
+    deviceSockets.get(deviceId).add(ws);
+
+    ws.send(
+      JSON.stringify({
+        type: "connection_status",
+        status: "connected",
+        device_id: deviceId,
+        server_time: device.last_seen_at,
+      })
+    );
+
+    ws.on("message", (raw) => {
+      try {
+        const now = Date.now();
+        const recent = (wsRateWindow.get(deviceId) || []).filter((t) => now - t < 10_000);
+        if (recent.length >= 400) {
+          sendSignalingError(ws, "ERR_WS_RATE_LIMIT", "WebSocket rate limit exceeded");
+          return;
+        }
+        recent.push(now);
+        wsRateWindow.set(deviceId, recent);
+
+        const parsedJson = JSON.parse(raw.toString("utf8"));
+        const validated = wsMessageSchema.safeParse(parsedJson);
+        if (!validated.success) {
+          sendSignalingError(ws, "ERR_WS_INVALID_FORMAT", "Invalid signaling message format");
+          return;
+        }
+
+        const msg = validated.data;
+        ws.isAlive = true;
+        device.is_online = true;
+        device.last_seen_at = new Date(now).toISOString();
+
+        if (msg.type === "ping") {
+          ws.send(
+            JSON.stringify({
+              type: "pong",
+              ts: now,
+              client_ts: msg.ts || msg.payload?.ts || null,
+            })
+          );
+          return;
+        }
+
+        if (!msg.session_id) {
+          sendSignalingError(ws, "ERR_MISSING_SESSION", "Missing session_id");
+          return;
+        }
+
+        const session = remoteSessionsById.get(msg.session_id);
+        if (!session || !["requested", "approved", "active"].includes(session.status)) {
+          sendSignalingError(ws, "ERR_SESSION_INACTIVE", "Session is not active", msg.session_id);
+          return;
+        }
+
+        const peerId =
+          session.controller_device_id === deviceId
+            ? session.target_device_id
+            : session.target_device_id === deviceId
+              ? session.controller_device_id
+              : null;
+
+        if (!peerId) {
+          sendSignalingError(ws, "ERR_UNAUTHORIZED_SESSION", "Unauthorized session relay", msg.session_id);
+          return;
+        }
+
+        const targetDeviceId = msg.target_device_id || peerId;
+        if (targetDeviceId !== peerId) {
+          sendSignalingError(ws, "ERR_UNAUTHORIZED_PEER", "Target peer mismatch", msg.session_id);
+          return;
+        }
+
+        if (msg.type === "session_join") {
+          ws.joinedSessions.add(msg.session_id);
+          if (!sessionParticipants.has(msg.session_id)) {
+            sessionParticipants.set(msg.session_id, new Set());
+          }
+          sessionParticipants.get(msg.session_id).add(deviceId);
+          const peerOnline = deviceSockets.has(peerId);
+          const peerJoined = sessionParticipants.get(msg.session_id).has(peerId);
+
+          ws.send(
+            JSON.stringify({
+              type: "connection_status",
+              session_id: msg.session_id,
+              status: "joined",
+              peer_device_id: peerId,
+              peer_online: peerOnline,
+              peer_joined: peerJoined,
+              ts: now,
+            })
+          );
+
+          sendToDeviceSockets(peerId, {
+            type: "connection_status",
+            session_id: msg.session_id,
+            from_device_id: deviceId,
+            status: "peer_joined",
+            peer_device_id: deviceId,
+            peer_online: true,
+            peer_joined: true,
+            ts: now,
+          });
+
+          // Replay any buffered offer or ICE candidates sent within last 60s before peer joined
+          const cache = sessionSignalCache.get(msg.session_id);
+          if (cache) {
+            if (cache.offer && cache.offer.fromDeviceId === peerId && now - cache.offer.createdAtMs < 60_000) {
+              ws.send(
+                JSON.stringify({
+                  type: cache.offer.type,
+                  session_id: msg.session_id,
+                  from_device_id: peerId,
+                  payload: { sdp: cache.offer.sdp },
+                })
+              );
+            }
+            for (const entry of cache.iceCandidates.values()) {
+              if (entry.fromDeviceId === peerId && now - entry.createdAtMs < 60_000) {
+                ws.send(
+                  JSON.stringify({
+                    type: "ice_candidate",
+                    session_id: msg.session_id,
+                    from_device_id: peerId,
+                    seq: entry.seq,
+                    payload: entry.payload,
+                  })
+                );
+              }
+            }
+          }
+          return;
+        }
+
+        if (msg.type === "session_leave") {
+          ws.joinedSessions.delete(msg.session_id);
+          sessionParticipants.get(msg.session_id)?.delete(deviceId);
+          sendToDeviceSockets(peerId, {
+            type: "connection_status",
+            session_id: msg.session_id,
+            from_device_id: deviceId,
+            status: "peer_left",
+            peer_device_id: deviceId,
+            peer_online: deviceSockets.has(deviceId),
+            peer_joined: false,
+            ts: now,
+          });
+          return;
+        }
+
+        if (msg.type === "offer" || msg.type === "sdp_offer") {
+          const sdp = msg.payload?.sdp;
+          if (!sdp) {
+            sendSignalingError(ws, "ERR_EMPTY_SDP", "Offer SDP payload is empty", msg.session_id);
+            return;
+          }
+          const cache = getOrCreateSignalCache(msg.session_id);
+          cache.offer = { fromDeviceId: deviceId, sdp, type: msg.type, createdAtMs: now };
+        } else if (msg.type === "answer" || msg.type === "sdp_answer") {
+          if (session.status === "approved" || session.status === "requested") {
+            session.status = "active";
+          }
+        } else if (msg.type === "ice_candidate") {
+          const candidateStr = msg.payload?.candidate;
+          if (!candidateStr) return;
+          const sdpMid = String(msg.payload?.sdpMid || "");
+          const sdpMLineIndex = Number(msg.payload?.sdpMLineIndex ?? 0);
+          const dedupKey = `${deviceId}|${sdpMid}|${sdpMLineIndex}|${candidateStr}`;
+          const cache = getOrCreateSignalCache(msg.session_id);
+          if (cache.iceCandidates.has(dedupKey)) {
+            return; // Deduplicate repeated trickle candidates
+          }
+          cache.seqCounter += 1;
+          cache.iceCandidates.set(dedupKey, {
+            fromDeviceId: deviceId,
+            seq: msg.seq ?? cache.seqCounter,
+            payload: msg.payload || {},
+            createdAtMs: now,
+          });
+          if (cache.iceCandidates.size > 160) {
+            const oldestKey = cache.iceCandidates.keys().next().value;
+            cache.iceCandidates.delete(oldestKey);
+          }
+        } else if (msg.type === "ice_restart" || msg.type === "renegotiate_request") {
+          const cache = sessionSignalCache.get(msg.session_id);
+          if (cache) {
+            cache.offer = null;
+          }
+        } else if (msg.type === "admin_command_ack" || msg.type === "admin_command_result") {
+          const cmdId = msg.payload?.id || msg.payload?.command_id;
+          const existing = cmdId ? adminCommandsById.get(cmdId) : null;
+          if (existing && existing.target_device_id === deviceId && existing.execution_status !== "CANCELLED") {
+            const nowIso = new Date(now).toISOString();
+            const nextExec = toStandardExecutionStatus(msg.payload?.execution_status || msg.payload?.status);
+            if (!existing.sent_at) existing.sent_at = nowIso;
+            if (!existing.delivered_at) existing.delivered_at = nowIso;
+            if (!existing.received_at) existing.received_at = nowIso;
+            if (nextExec === "PROCESSING" && !existing.processing_at) existing.processing_at = nowIso;
+            if (!["SUCCEEDED", "FAILED", "REJECTED", "TIMEOUT", "CANCELLED"].includes(existing.execution_status)) {
+              existing.execution_status = nextExec;
+              existing.status = String(msg.payload?.status || nextExec).toLowerCase();
+              if (msg.payload?.message) existing.message = String(msg.payload.message);
+              if (msg.payload?.error_code) existing.error_code = String(msg.payload.error_code);
+              if (msg.payload?.error_message) existing.error_message = String(msg.payload.error_message);
+              if (msg.payload?.result_data && typeof msg.payload.result_data === "object") {
+                existing.result_data = msg.payload.result_data;
+                existing.response_data = msg.payload.result_data;
+              }
+              if (["SUCCEEDED", "FAILED", "REJECTED", "TIMEOUT", "CANCELLED"].includes(nextExec)) {
+                existing.executed_at = nowIso;
+              }
+              existing.updated_at = nowIso;
+            }
+          }
+        } else if (msg.type === "session_end") {
+          session.status = "ended";
+          session.ended_at = new Date(now).toISOString();
+          session.end_reason = "peer_disconnected";
+          sessionSignalCache.delete(msg.session_id);
+          sessionParticipants.delete(msg.session_id);
+        }
+
+        const delivered = sendToDeviceSockets(peerId, {
+          type: msg.type,
+          session_id: msg.session_id,
+          from_device_id: deviceId,
+          seq: msg.seq,
+          payload: msg.payload || {},
+        });
+
+        if (delivered === 0 && (msg.type === "offer" || msg.type === "sdp_offer" || msg.type === "ice_restart")) {
+          sendSignalingError(
+            ws,
+            "PEER_OFFLINE",
+            "Target peer WebSocket is currently offline; signaling buffered briefly for reconnect.",
+            msg.session_id
+          );
+        }
+      } catch (err) {
+        logError("ws", "Message handling error", { deviceId, error: err.message });
+        sendSignalingError(ws, "ERR_WS_INTERNAL", err.message || "Signaling handling error");
+      }
+    });
+
+    ws.on("close", () => {
+      const set = deviceSockets.get(deviceId);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) {
+          deviceSockets.delete(deviceId);
+          wsRateWindow.delete(deviceId);
+          device.is_online = false;
+          device.last_seen_at = new Date().toISOString();
+          for (const sessId of ws.joinedSessions || []) {
+            sessionParticipants.get(sessId)?.delete(deviceId);
+            const sess = remoteSessionsById.get(sessId);
+            if (sess) {
+              const otherId =
+                sess.controller_device_id === deviceId ? sess.target_device_id : sess.controller_device_id;
+              sendToDeviceSockets(otherId, {
+                type: "connection_status",
+                session_id: sessId,
+                from_device_id: deviceId,
+                status: "peer_offline",
+                peer_device_id: deviceId,
+                peer_online: false,
+                peer_joined: false,
+                ts: Date.now(),
+              });
+            }
+          }
+        }
+      }
+    });
+  } catch (err) {
+    logError("ws", "WebSocket handshake failure", { error: err.message });
+    ws.close(1011, "Internal server error");
+  }
+});
+
+const wsHeartbeatInterval = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 25_000);
+
+// ============================================================================
+// 9. SERVER STARTUP & GRACEFUL SHUTDOWN
+// ============================================================================
+server.listen(PORT, HOST, () => {
+  logInfo("server", `ALH-Z Remote automatic backend listening on ${HOST}:${PORT}`);
+});
+
+async function gracefulShutdown(signal) {
+  logInfo("shutdown", `Received ${signal}. Closing server gracefully...`);
+  clearInterval(wsHeartbeatInterval);
+
+  for (const ws of wss.clients) {
+    try {
+      ws.close(1001, "Server shutting down");
+    } catch {
+      // Ignore socket close error
+    }
+  }
+
+  server.close(() => {
+    logInfo("shutdown", "HTTP & WebSocket server closed cleanly.");
+    process.exit(0);
+  });
+
+  setTimeout(() => process.exit(1), 8000).unref();
+}
+
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("unhandledRejection", (reason) => {
+  logError("process", "Unhandled Promise Rejection", { reason: String(reason) });
+});
+process.on("uncaughtException", (err) => {
+  logError("process", "Uncaught Exception", { error: err.message });
+});
