@@ -90,6 +90,8 @@ export function normalizeCategoryLabel(category) {
       return "Selected Document";
     case "screenshot":
       return "Authorized Screenshot";
+    case "screenshot_annotated":
+      return "Authorized Annotated Screenshot";
     case "screen_recording":
       return "Authorized Screen Recording";
     case "sms":
@@ -102,7 +104,24 @@ export function normalizeCategoryLabel(category) {
 }
 
 export function buildTelegramDeliveryMessage(transfer) {
-  const timestamp = transfer.completed_at || transfer.updated_at || transfer.created_at || new Date().toISOString();
+  const timestamp = transfer.capture_time || transfer.completed_at || transfer.updated_at || transfer.created_at || new Date().toISOString();
+  const catLower = String(transfer.category || "").toLowerCase();
+  if (catLower === "screenshot_annotated" || (catLower === "screenshot" && transfer.snapshot_id)) {
+    const devLabel = transfer.target_device_id
+      ? `${transfer.target_device_name || "Android Target Device"} (${transfer.target_device_id})`
+      : (transfer.target_device_name || "Android Target Device");
+    const countStr = transfer.detected_element_count != null ? String(transfer.detected_element_count) : "0";
+    return [
+      "ALH-Z REMOTE — SCREENSHOT",
+      "",
+      `Device: ${devLabel}`,
+      `Snapshot ID: ${transfer.snapshot_id || "N/A"}`,
+      `Detected Elements: ${countStr}`,
+      `Capture Time: ${timestamp}`,
+      "",
+      "Status: Screenshot Captured Successfully.",
+    ].join("\n");
+  }
   const lines = [
     "ALH-Z Remote",
     `Target Device: ${transfer.target_device_name || "Android Target Device"}`,
@@ -124,7 +143,7 @@ function resolveTelegramSendEndpoint(mimeType, fileName, category) {
   if (
     mime.startsWith("image/") &&
     !mime.includes("svg") &&
-    (cat.includes("photo") || cat === "gallery" || cat === "screenshot" || /\.(jpe?g|png|webp)$/i.test(lowerName))
+    (cat.includes("photo") || cat === "gallery" || cat === "screenshot" || cat === "screenshot_annotated" || /\.(jpe?g|png|webp)$/i.test(lowerName))
   ) {
     return { method: "sendPhoto", fieldName: "photo" };
   }
