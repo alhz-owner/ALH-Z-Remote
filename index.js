@@ -4,6 +4,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -54,6 +55,9 @@ const isMeteredTurnConfigured = Boolean(METERED_DOMAIN && METERED_SECRET_KEY);
 const isTurnConfigured =
   isDynamicTurnConfigured || isStaticTurnConfigured || isCloudflareTurnConfigured || isMeteredTurnConfigured;
 const PAIRING_TTL_SECONDS = 180;
+const PAIRING_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
+const AUTO_APPROVE_COUNTDOWN_SECONDS = 3;
+const AUTO_APPROVE_MIN_ELAPSED_MS = 2500;
 const MAX_ACTIVE_SESSIONS_PER_DEVICE = 5;
 const COMMAND_DEFAULT_TTL_MS = 35_000;
 
@@ -98,9 +102,16 @@ const adminSharedFilesById = new Map(); // fileId -> { id, session_id, sender_de
 const deviceTelemetryById = new Map(); // deviceId -> latest heartbeat telemetry object
 const screenSnapshotsBySessionId = new Map(); // sessionId -> latest annotated snapshot + elements
 
+const approvalAuditLogs = []; // Audit trail entries for pairing/approval events
+const telegramVerificationDedup = new Map(); // dedupKey -> { timestampIso, deviceId, pairCode, telegramMessageId }
+
 const IDENTITY_STORE_PATH =
   (process.env.IDENTITY_STORE_PATH || "").trim() ||
   path.join(process.cwd(), "data", "device-identities.json");
+
+const STATE_STORE_PATH =
+  (process.env.STATE_STORE_PATH || "").trim() ||
+  path.join(path.dirname(IDENTITY_STORE_PATH), "alhz-state.json");
 
 function loadDeviceIdentitiesFromDisk() {
   try {
@@ -117,12 +128,81 @@ function loadDeviceIdentitiesFromDisk() {
         });
         continue;
       }
-      devicesById.set(rec.id, { ...rec, is_online: false });
+      devicesById.set(rec.id, {
+        auto_approve_enabled: false,
+        auto_approve_seconds: AUTO_APPROVE_COUNTDOWN_SECONDS,
+        ...rec,
+        is_online: false,
+      });
       deviceIdByPermanentPairCode.set(rec.permanent_pair_code, rec.id);
     }
     logInfo("identity_store", "Loaded persisted device identities", { count: devicesById.size });
   } catch (err) {
     logError("identity_store", "Failed to load persisted device identities", { error: err?.message });
+  }
+}
+
+function loadPersistentStateFromDisk() {
+  loadDeviceIdentitiesFromDisk();
+  try {
+    if (!fs.existsSync(STATE_STORE_PATH)) return;
+    const raw = fs.readFileSync(STATE_STORE_PATH, "utf8");
+    const state = JSON.parse(raw);
+    if (!state || typeof state !== "object") return;
+
+    if (Array.isArray(state.devices)) {
+      for (const rec of state.devices) {
+        if (!rec?.id) continue;
+        if (
+          rec.permanent_pair_code &&
+          deviceIdByPermanentPairCode.has(rec.permanent_pair_code) &&
+          deviceIdByPermanentPairCode.get(rec.permanent_pair_code) !== rec.id
+        ) {
+          continue;
+        }
+        devicesById.set(rec.id, {
+          auto_approve_enabled: false,
+          auto_approve_seconds: AUTO_APPROVE_COUNTDOWN_SECONDS,
+          ...rec,
+          is_online: false,
+        });
+        if (rec.permanent_pair_code) {
+          deviceIdByPermanentPairCode.set(rec.permanent_pair_code, rec.id);
+        }
+      }
+    }
+    if (Array.isArray(state.pairingTokens)) {
+      for (const t of state.pairingTokens) {
+        if (t?.id) pairingTokensById.set(t.id, t);
+      }
+    }
+    if (Array.isArray(state.connectionRequests)) {
+      for (const r of state.connectionRequests) {
+        if (r?.id) connectionRequestsById.set(r.id, r);
+      }
+    }
+    if (Array.isArray(state.devicePairs)) {
+      for (const p of state.devicePairs) {
+        if (p?.id) devicePairsById.set(p.id, p);
+      }
+    }
+    if (Array.isArray(state.approvalAuditLogs)) {
+      approvalAuditLogs.push(...state.approvalAuditLogs.slice(-500));
+    }
+    if (Array.isArray(state.telegramVerificationDedup)) {
+      for (const entry of state.telegramVerificationDedup) {
+        if (entry?.key && entry?.value) {
+          telegramVerificationDedup.set(entry.key, entry.value);
+        }
+      }
+    }
+    logInfo("state_store", "Loaded persistent pairing & approval state", {
+      devices: devicesById.size,
+      requests: connectionRequestsById.size,
+      pairs: devicePairsById.size,
+    });
+  } catch (err) {
+    logError("state_store", "Failed to load persistent state", { error: err?.message });
   }
 }
 
@@ -138,7 +218,30 @@ function persistDeviceIdentitiesToDisk() {
   }
 }
 
-loadDeviceIdentitiesFromDisk();
+function persistStateToDisk() {
+  persistDeviceIdentitiesToDisk();
+  try {
+    fs.mkdirSync(path.dirname(STATE_STORE_PATH), { recursive: true });
+    const payload = {
+      devices: [...devicesById.values()],
+      pairingTokens: [...pairingTokensById.values()],
+      connectionRequests: [...connectionRequestsById.values()],
+      devicePairs: [...devicePairsById.values()],
+      approvalAuditLogs: approvalAuditLogs.slice(-500),
+      telegramVerificationDedup: [...telegramVerificationDedup.entries()]
+        .slice(-200)
+        .map(([key, value]) => ({ key, value })),
+      saved_at: new Date().toISOString(),
+    };
+    const tmpPath = `${STATE_STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+    fs.renameSync(tmpPath, STATE_STORE_PATH);
+  } catch (err) {
+    logError("state_store", "Failed to persist pairing state", { error: err?.message });
+  }
+}
+
+loadPersistentStateFromDisk();
 
 const failedPairingAttempts = new Map(); // key -> { count, resetAt }
 const wsRateWindow = new Map(); // deviceId -> timestamps[]
@@ -655,10 +758,26 @@ setInterval(() => {
       pairingTokensById.delete(id);
     }
   }
+  let expiredAnyRequest = false;
   for (const req of connectionRequestsById.values()) {
-    if (req.status === "pending" && new Date(req.expires_at).getTime() <= now) {
+    if (["pending", "delivered"].includes(req.status) && new Date(req.expires_at).getTime() <= now) {
+      const prevStatus = req.status;
       req.status = "expired";
+      req.responded_at = new Date(now).toISOString();
+      expiredAnyRequest = true;
+      recordPairingAuditLog({
+        requestId: req.id,
+        controllerDeviceId: req.controller_device_id,
+        targetDeviceId: req.target_device_id,
+        eventType: "request_expired",
+        statusBefore: prevStatus,
+        statusAfter: "expired",
+      });
+      notifyControllerOfRequestStatus(req);
     }
+  }
+  if (expiredAnyRequest) {
+    persistStateToDisk();
   }
   for (const cmd of adminCommandsById.values()) {
     expireStaleCommandIfNeeded(cmd, now);
@@ -728,7 +847,7 @@ app.use(
       if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
       return callback(new Error("CORS origin not permitted"));
     },
-    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: [
       "Content-Type",
       "Authorization",
@@ -907,6 +1026,8 @@ app.post("/api/auth/device-session", (req, res, next) => {
       permanent_pair_code: permanentPairCode,
       registration_status: "registered",
       recovery_secret_hash: recoverySecretHash,
+      auto_approve_enabled: Boolean(existing?.auto_approve_enabled ?? false),
+      auto_approve_seconds: AUTO_APPROVE_COUNTDOWN_SECONDS,
       is_online: true,
       is_verified: true,
       is_revoked: false,
@@ -917,7 +1038,7 @@ app.post("/api/auth/device-session", (req, res, next) => {
 
     devicesById.set(deviceId, device);
     deviceIdByPermanentPairCode.set(permanentPairCode, deviceId);
-    persistDeviceIdentitiesToDisk();
+    persistStateToDisk();
 
     if (permanentPairCode) {
       const pairCodeHash = sha256Hex(permanentPairCode);
@@ -1015,7 +1136,7 @@ app.post("/api/devices/recover", strictPairingLimiter, (req, res) => {
 
   device.last_seen_at = new Date().toISOString();
   device.is_online = true;
-  persistDeviceIdentitiesToDisk();
+  persistStateToDisk();
 
   const accessToken = signDeviceToken(device.id, device.hardware_fingerprint);
   logInfo("identity", "Device identity recovered successfully", {
@@ -1144,6 +1265,7 @@ app.post("/api/devices/revoke", requireDeviceAuth, (req, res) => {
     for (const ws of sockets) ws.close(4003, "Device revoked");
     deviceSockets.delete(device_id);
   }
+  persistStateToDisk();
 
   return res.json({ revoked: true, device_id });
 });
@@ -1224,6 +1346,131 @@ app.post("/api/devices/heartbeat", requireDeviceAuth, (req, res) => {
 // ============================================================================
 // 6. PAIRING API (QR CODE & 6-DIGIT PAIR CODE)
 // ============================================================================
+function mapRequestStatus(status) {
+  switch (String(status || "").toLowerCase()) {
+    case "pending":
+      return "PENDING";
+    case "delivered":
+      return "DELIVERED";
+    case "approved":
+      return "APPROVED";
+    case "auto_approved":
+      return "AUTO_APPROVED";
+    case "rejected":
+      return "REJECTED";
+    case "cancelled":
+      return "CANCELLED";
+    case "expired":
+      return "EXPIRED";
+    default:
+      return String(status || "PENDING").toUpperCase();
+  }
+}
+
+function recordPairingAuditLog({
+  requestId = null,
+  controllerDeviceId = null,
+  targetDeviceId = null,
+  eventType,
+  statusBefore = null,
+  statusAfter = null,
+  approvalMethod = null,
+  details = {},
+}) {
+  const entry = {
+    id: crypto.randomUUID(),
+    request_id: requestId,
+    controller_device_id: controllerDeviceId,
+    target_device_id: targetDeviceId,
+    event_type: eventType,
+    status_before: statusBefore,
+    status_after: statusAfter,
+    approval_method: approvalMethod,
+    details,
+    created_at: new Date().toISOString(),
+  };
+  approvalAuditLogs.push(entry);
+  if (approvalAuditLogs.length > 500) {
+    approvalAuditLogs.splice(0, approvalAuditLogs.length - 500);
+  }
+  return entry;
+}
+
+function buildEnrichedConnectionRequest(connReq) {
+  if (!connReq) return null;
+  const ctrlDev = devicesById.get(connReq.controller_device_id);
+  const targetDev = devicesById.get(connReq.target_device_id);
+  const targetOnline = Boolean(
+    deviceSockets.has(connReq.target_device_id) || isDeviceCurrentlyReachable(connReq.target_device_id)
+  );
+  return {
+    ...connReq,
+    request_id: connReq.id,
+    request_status: mapRequestStatus(connReq.status),
+    controller_device_name: ctrlDev?.device_name || ctrlDev?.model || "Controller Device",
+    controller_user_email: ctrlDev?.model || "Paired Device",
+    target_device_name: targetDev?.device_name || targetDev?.model || "Target Device",
+    target_online: targetOnline,
+    auto_approve_enabled: Boolean(targetDev?.auto_approve_enabled ?? false),
+    countdown_seconds: Number(connReq.countdown_seconds || AUTO_APPROVE_COUNTDOWN_SECONDS),
+  };
+}
+
+function notifyControllerOfRequestStatus(connRequest) {
+  if (!connRequest) return;
+  const enriched = buildEnrichedConnectionRequest(connRequest);
+  sendToDeviceSockets(connRequest.controller_device_id, {
+    type: "pairing_request_status",
+    request_id: connRequest.id,
+    request_status: enriched.request_status,
+    target_online: enriched.target_online,
+    auto_approve_enabled: enriched.auto_approve_enabled,
+    countdown_seconds: enriched.countdown_seconds,
+    request: enriched,
+  });
+}
+
+function markPairingRequestDelivered(connRequest, source = "ack") {
+  if (!connRequest) return { changed: false, request: null };
+  const targetDevice = devicesById.get(connRequest.target_device_id);
+  const nowIso = new Date().toISOString();
+  let changed = false;
+
+  if (connRequest.status === "pending") {
+    const prevStatus = connRequest.status;
+    connRequest.status = "delivered";
+    connRequest.delivered_at = connRequest.delivered_at || nowIso;
+    if (targetDevice?.auto_approve_enabled && !connRequest.countdown_started_at) {
+      connRequest.countdown_started_at = nowIso;
+    }
+    connRequest.countdown_seconds = AUTO_APPROVE_COUNTDOWN_SECONDS;
+    connRequest.updated_at = nowIso;
+    changed = true;
+    recordPairingAuditLog({
+      requestId: connRequest.id,
+      controllerDeviceId: connRequest.controller_device_id,
+      targetDeviceId: connRequest.target_device_id,
+      eventType: "request_delivered",
+      statusBefore: prevStatus,
+      statusAfter: "delivered",
+      details: {
+        source,
+        auto_approve_enabled: Boolean(targetDevice?.auto_approve_enabled),
+      },
+    });
+  } else if (connRequest.status === "delivered" && targetDevice?.auto_approve_enabled && !connRequest.countdown_started_at) {
+    connRequest.countdown_started_at = nowIso;
+    connRequest.updated_at = nowIso;
+    changed = true;
+  }
+
+  if (changed) {
+    persistStateToDisk();
+    notifyControllerOfRequestStatus(connRequest);
+  }
+  return { changed, request: buildEnrichedConnectionRequest(connRequest) };
+}
+
 function handleCreatePairing(req, res) {
   const schema = z.object({
     target_device_id: z.string().uuid().optional(),
@@ -1250,7 +1497,7 @@ function handleCreatePairing(req, res) {
     if (targetDevice) targetDevice.permanent_pair_code = pairCode;
     if (req.device) req.device.permanent_pair_code = pairCode;
     deviceIdByPermanentPairCode.set(pairCode, targetDeviceId);
-    persistDeviceIdentitiesToDisk();
+    persistStateToDisk();
   } else if (
     (parsed.data.preferred_pair_code && parsed.data.preferred_pair_code !== existingPermanent) ||
     (parsed.data.pair_code && parsed.data.pair_code !== existingPermanent)
@@ -1286,6 +1533,7 @@ function handleCreatePairing(req, res) {
     expires_at: expiresAt.toISOString(),
     created_at: nowIso,
   });
+  persistStateToDisk();
 
   const qrPayload = JSON.stringify({
     v: 1,
@@ -1345,42 +1593,53 @@ function handleVerifyPairing(req, res) {
     }
   }
 
-  // Step 2: If pair_code, match any token or reactivate
+  // Step 2: Permanent pair_code always stays valid — match any persisted token or reactivate
   if (!matchedToken && pair_code) {
     for (const t of pairingTokensById.values()) {
       if (t.pair_code_hash === digest || t.pair_code === pair_code) {
         matchedToken = t;
         matchedToken.is_used = false;
-        matchedToken.expires_at = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+        matchedToken.expires_at = new Date(nowMs + 30 * 24 * 3600 * 1000).toISOString();
         break;
       }
     }
   }
 
-  // Step 3: If pair_code, match any registered target device with permanent_pair_code
+  // Step 3: Direct lookup against permanent_pair_code registry (offline-safe & restart-safe)
   if (!matchedToken && pair_code) {
-    for (const d of devicesById.values()) {
-      if (d.permanent_pair_code === pair_code && d.id !== controllerDeviceId && !d.is_revoked) {
-        const rawToken = crypto.randomBytes(24).toString("base64url");
-        const tokenId = crypto.randomUUID();
-        const nowIso = new Date().toISOString();
-        const expiresAt = new Date(Date.now() + 30 * 24 * 3600 * 1000);
-        matchedToken = {
-          id: tokenId,
-          target_device_id: d.id,
-          target_user_id: d.id,
-          token_hash: sha256Hex(rawToken),
-          pair_code_hash: digest,
-          pair_code: pair_code,
-          method: "pair_code",
-          is_used: false,
-          used_at: null,
-          expires_at: expiresAt.toISOString(),
-          created_at: nowIso,
-        };
-        pairingTokensById.set(tokenId, matchedToken);
-        break;
+    const targetId = deviceIdByPermanentPairCode.get(pair_code);
+    const directTarget = targetId ? devicesById.get(targetId) : null;
+    const candidateTarget =
+      directTarget && !directTarget.is_revoked
+        ? directTarget
+        : [...devicesById.values()].find(
+            (d) => d.permanent_pair_code === pair_code && !d.is_revoked
+          );
+    if (candidateTarget) {
+      if (candidateTarget.id === controllerDeviceId) {
+        return res.status(400).json({
+          code: "PAIR_CODE_INVALID",
+          error: "Cannot pair a device with itself.",
+        });
       }
+      const rawToken = crypto.randomBytes(24).toString("base64url");
+      const tokenId = crypto.randomUUID();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + 30 * 24 * 3600 * 1000);
+      matchedToken = {
+        id: tokenId,
+        target_device_id: candidateTarget.id,
+        target_user_id: candidateTarget.id,
+        token_hash: sha256Hex(rawToken),
+        pair_code_hash: digest,
+        pair_code,
+        method: "pair_code",
+        is_used: false,
+        used_at: null,
+        expires_at: expiresAt.toISOString(),
+        created_at: nowIso,
+      };
+      pairingTokensById.set(tokenId, matchedToken);
     }
   }
 
@@ -1413,45 +1672,45 @@ function handleVerifyPairing(req, res) {
   }
 
   const targetSocketCount = deviceSockets.get(matchedToken.target_device_id)?.size || 0;
-  const targetOnline = Boolean(targetDevice.is_online || targetSocketCount > 0);
+  const targetOnline = Boolean(
+    targetSocketCount > 0 || isDeviceCurrentlyReachable(matchedToken.target_device_id)
+  );
   if (!targetOnline) {
-    logInfo("pairing", "Target device offline during pairing claim", {
+    logInfo("pairing", "Target device offline during pairing claim — queuing approval request", {
       code: "TARGET_OFFLINE",
       controllerDeviceId,
       targetDeviceId: matchedToken.target_device_id,
     });
   }
 
-  // If already paired, revoke old active pair so re-pairing completes cleanly
-  const existingPair = findActivePair(controllerDeviceId, matchedToken.target_device_id);
-  if (existingPair) {
-    existingPair.status = "revoked";
-  }
-
-  matchedToken.used_at = new Date().toISOString();
+  matchedToken.used_at = new Date(nowMs).toISOString();
   clearFailedPairingAttempts(bruteKey);
 
-  const requestExpiresAt = new Date(Date.now() + 180 * 1000).toISOString();
+  // Separate persistent Approval Request queue TTL (24 hours) from Target offline status
+  const requestExpiresAt = new Date(nowMs + PAIRING_QUEUE_TTL_MS).toISOString();
 
-  // Deduplicate existing active pending pairing request
+  // Deduplicate existing active pending/delivered pairing request between this Controller & Target
   let connRequest = null;
   for (const r of connectionRequestsById.values()) {
     if (
       r.controller_device_id === controllerDeviceId &&
       r.target_device_id === matchedToken.target_device_id &&
       r.request_type === "pairing" &&
-      r.status === "pending" &&
+      ["pending", "delivered"].includes(r.status) &&
       new Date(r.expires_at).getTime() > nowMs
     ) {
       r.pairing_token_id = matchedToken.id;
       r.expires_at = requestExpiresAt;
+      r.updated_at = new Date(nowMs).toISOString();
       connRequest = r;
       break;
     }
   }
+  const isDeduplicated = Boolean(connRequest);
 
   if (!connRequest) {
     const reqId = crypto.randomUUID();
+    const nowIso = new Date(nowMs).toISOString();
     connRequest = {
       id: reqId,
       pairing_token_id: matchedToken.id,
@@ -1461,73 +1720,106 @@ function handleVerifyPairing(req, res) {
       target_user_id: matchedToken.target_device_id,
       request_type: "pairing",
       status: "pending",
+      pair_code_used: pair_code || null,
+      delivered_at: null,
+      countdown_started_at: null,
+      countdown_seconds: AUTO_APPROVE_COUNTDOWN_SECONDS,
+      approval_method: null,
       expires_at: requestExpiresAt,
       responded_at: null,
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
+      updated_at: nowIso,
     };
     connectionRequestsById.set(reqId, connRequest);
+    recordPairingAuditLog({
+      requestId: reqId,
+      controllerDeviceId,
+      targetDeviceId: matchedToken.target_device_id,
+      eventType: targetOnline ? "request_queued_online" : "request_queued_offline",
+      statusBefore: null,
+      statusAfter: "pending",
+      details: {
+        method: qr_token ? "qr_code" : "pair_code",
+        target_online: targetOnline,
+      },
+    });
   }
 
-  const enrichedRequest = {
-    ...connRequest,
-    controller_device_name: req.device.device_name,
-    controller_user_email: req.device.model,
-    target_online: targetOnline,
-  };
+  persistStateToDisk();
 
+  const enrichedRequest = buildEnrichedConnectionRequest(connRequest);
   sendToDeviceSockets(matchedToken.target_device_id, {
     type: "pairing_request",
     request: enrichedRequest,
   });
 
-  logInfo("pairing", "Pairing request created", {
+  logInfo("pairing", "Pairing request created/queued", {
     code: targetOnline ? "PAIR_CODE_VALID" : "TARGET_OFFLINE",
     requestId: enrichedRequest.id,
     controllerDeviceId,
     targetDeviceId: matchedToken.target_device_id,
     targetOnline,
+    autoApproveEnabled: Boolean(targetDevice.auto_approve_enabled),
     method: qr_token ? "qr_code" : "pair_code",
   });
 
-  return res.status(201).json({
+  return res.status(isDeduplicated ? 200 : 201).json({
     code: targetOnline ? "PAIR_CODE_VALID" : "TARGET_OFFLINE",
+    deduplicated: isDeduplicated,
     target_online: targetOnline,
+    auto_approve_enabled: Boolean(targetDevice.auto_approve_enabled),
     request: enrichedRequest,
   });
 }
 
-function handleConfirmPairing(req, res) {
-  const schema = z.object({
-    request_id: z.string().uuid(),
-    decision: z.enum(["approved", "rejected"]),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: "Invalid confirmation payload.", details: parsed.error.flatten() });
+function finalizePairingDecision(connRequest, { decision, approvalMethod = null }) {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const prevStatus = connRequest.status;
+  const targetDevice = devicesById.get(connRequest.target_device_id);
+
+  const normalizedDecision =
+    decision === "auto_approved" || approvalMethod === "auto_3s"
+      ? "auto_approved"
+      : decision;
+
+  if (normalizedDecision === "auto_approved") {
+    if (!targetDevice?.auto_approve_enabled) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: "AUTO_APPROVAL_DISABLED",
+        error: "Auto Approval Mode is OFF on Target device. Explicit manual approval is required.",
+      };
+    }
+    const anchorIso = connRequest.countdown_started_at || connRequest.delivered_at || connRequest.created_at;
+    const elapsedMs = nowMs - new Date(anchorIso).getTime();
+    if (!Number.isFinite(elapsedMs) || elapsedMs < AUTO_APPROVE_MIN_ELAPSED_MS) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: "COUNTDOWN_NOT_ELAPSED",
+        error: "3-second Auto Approval countdown has not completed on the server.",
+      };
+    }
   }
 
-  const { request_id, decision } = parsed.data;
-  const connRequest = connectionRequestsById.get(request_id);
-
-  if (!connRequest || connRequest.target_device_id !== req.deviceId || connRequest.status !== "pending") {
-    return res.status(404).json({ error: "Pending pairing request not found or already processed." });
-  }
-
-  if (new Date(connRequest.expires_at).getTime() <= Date.now()) {
-    connRequest.status = "expired";
-    return res.status(410).json({ error: "Pairing request has expired." });
-  }
-
-  connRequest.status = decision;
-  connRequest.responded_at = new Date().toISOString();
+  connRequest.status = normalizedDecision;
+  connRequest.responded_at = nowIso;
+  connRequest.updated_at = nowIso;
 
   let pair = null;
-  if (decision === "approved") {
+  if (normalizedDecision === "approved" || normalizedDecision === "auto_approved") {
     const tokenObj = pairingTokensById.get(connRequest.pairing_token_id);
-    const pairedVia = tokenObj?.method === "pair_code" ? "pair_code" : "qr_code";
+    const pairedVia = tokenObj?.method === "qr_code" ? "qr_code" : "pair_code";
+    connRequest.approval_method =
+      approvalMethod ||
+      (normalizedDecision === "auto_approved" ? "auto_3s" : pairedVia === "qr_code" ? "qr_code" : "manual");
 
     const existing = findActivePair(connRequest.controller_device_id, connRequest.target_device_id);
     if (existing) {
+      existing.paired_via = pairedVia;
+      existing.updated_at = nowIso;
       pair = existing;
     } else {
       const pairId = crypto.randomUUID();
@@ -1539,56 +1831,281 @@ function handleConfirmPairing(req, res) {
         target_user_id: connRequest.target_device_id,
         status: "active",
         paired_via: pairedVia,
-        created_at: new Date().toISOString(),
+        created_at: nowIso,
       };
       devicePairsById.set(pairId, pair);
     }
 
-    // Expire any older duplicate pending pairing requests
+    // Expire any older duplicate in-flight pairing requests
     for (const r of connectionRequestsById.values()) {
       if (
-        r.id !== request_id &&
+        r.id !== connRequest.id &&
         r.controller_device_id === connRequest.controller_device_id &&
         r.target_device_id === connRequest.target_device_id &&
         r.request_type === "pairing" &&
-        r.status === "pending"
+        ["pending", "delivered"].includes(r.status)
       ) {
         r.status = "expired";
+        r.responded_at = nowIso;
+        r.updated_at = nowIso;
       }
     }
+  } else {
+    connRequest.approval_method = normalizedDecision === "cancelled" ? "cancelled" : "manual";
   }
 
+  recordPairingAuditLog({
+    requestId: connRequest.id,
+    controllerDeviceId: connRequest.controller_device_id,
+    targetDeviceId: connRequest.target_device_id,
+    eventType: `request_${normalizedDecision}`,
+    statusBefore: prevStatus,
+    statusAfter: normalizedDecision,
+    approvalMethod: connRequest.approval_method,
+  });
+
+  persistStateToDisk();
+
+  const enrichedRequest = buildEnrichedConnectionRequest(connRequest);
   const decisionEnvelope = {
     type: "pairing_decision",
-    request_id,
-    decision,
+    request_id: connRequest.id,
+    decision: normalizedDecision,
+    request_status: enrichedRequest.request_status,
+    approval_method: connRequest.approval_method,
+    target_device_id: connRequest.target_device_id,
     pair,
+    request: enrichedRequest,
   };
   sendToDeviceSockets(connRequest.controller_device_id, decisionEnvelope);
   sendToDeviceSockets(connRequest.target_device_id, decisionEnvelope);
+  notifyControllerOfRequestStatus(connRequest);
 
-  return res.json({ status: decision, pair });
+  return {
+    ok: true,
+    status: normalizedDecision,
+    request_status: enrichedRequest.request_status,
+    approval_method: connRequest.approval_method,
+    pair,
+    request: enrichedRequest,
+  };
 }
+
+function handleConfirmPairing(req, res) {
+  const schema = z.object({
+    request_id: z.string().uuid(),
+    decision: z.enum(["approved", "auto_approved", "rejected", "cancelled"]),
+    approval_method: z.enum(["manual", "auto_3s", "qr_code", "cancelled"]).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid confirmation payload.", details: parsed.error.flatten() });
+  }
+
+  const { request_id, decision, approval_method } = parsed.data;
+  const connRequest = connectionRequestsById.get(request_id);
+
+  if (
+    !connRequest ||
+    connRequest.target_device_id !== req.deviceId ||
+    !["pending", "delivered"].includes(connRequest.status)
+  ) {
+    return res.status(404).json({ error: "Pending pairing request not found or already processed." });
+  }
+
+  if (new Date(connRequest.expires_at).getTime() <= Date.now()) {
+    connRequest.status = "expired";
+    connRequest.responded_at = new Date().toISOString();
+    persistStateToDisk();
+    notifyControllerOfRequestStatus(connRequest);
+    return res.status(410).json({ error: "Pairing request has expired." });
+  }
+
+  const outcome = finalizePairingDecision(connRequest, {
+    decision,
+    approvalMethod: approval_method || null,
+  });
+
+  if (!outcome.ok) {
+    return res.status(outcome.httpStatus || 400).json({
+      code: outcome.code,
+      error: outcome.error,
+    });
+  }
+
+  return res.json({
+    status: outcome.status,
+    request_status: outcome.request_status,
+    approval_method: outcome.approval_method,
+    pair: outcome.pair,
+    request: outcome.request,
+  });
+}
+
+app.get("/api/devices/auto-approval", requireDeviceAuth, (req, res) => {
+  return res.json({
+    device_id: req.deviceId,
+    auto_approve_enabled: Boolean(req.device.auto_approve_enabled ?? false),
+    countdown_seconds: AUTO_APPROVE_COUNTDOWN_SECONDS,
+  });
+});
+
+function handleUpdateAutoApproval(req, res) {
+  const schema = z
+    .object({
+      enabled: z.boolean().optional(),
+      auto_approve_enabled: z.boolean().optional(),
+    })
+    .refine(
+      (v) => typeof v.enabled === "boolean" || typeof v.auto_approve_enabled === "boolean",
+      "Provide boolean enabled or auto_approve_enabled."
+    );
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid auto-approval payload.", details: parsed.error.flatten() });
+  }
+
+  const nextEnabled =
+    typeof parsed.data.enabled === "boolean"
+      ? parsed.data.enabled
+      : Boolean(parsed.data.auto_approve_enabled);
+  const prevEnabled = Boolean(req.device.auto_approve_enabled ?? false);
+  req.device.auto_approve_enabled = nextEnabled;
+  req.device.auto_approve_seconds = AUTO_APPROVE_COUNTDOWN_SECONDS;
+  req.device.updated_at = new Date().toISOString();
+
+  recordPairingAuditLog({
+    targetDeviceId: req.deviceId,
+    eventType: nextEnabled ? "auto_approval_enabled" : "auto_approval_disabled",
+    statusBefore: prevEnabled ? "ON" : "OFF",
+    statusAfter: nextEnabled ? "ON" : "OFF",
+  });
+  persistStateToDisk();
+
+  sendToDeviceSockets(req.deviceId, {
+    type: "auto_approval_updated",
+    device_id: req.deviceId,
+    auto_approve_enabled: nextEnabled,
+    countdown_seconds: AUTO_APPROVE_COUNTDOWN_SECONDS,
+  });
+
+  return res.json({
+    ok: true,
+    device_id: req.deviceId,
+    auto_approve_enabled: nextEnabled,
+    countdown_seconds: AUTO_APPROVE_COUNTDOWN_SECONDS,
+  });
+}
+
+app.put("/api/devices/auto-approval", requireDeviceAuth, handleUpdateAutoApproval);
+app.post("/api/devices/auto-approval", requireDeviceAuth, handleUpdateAutoApproval);
+
+app.post("/api/pairing/requests/:requestId/ack", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.requestId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid request UUID." });
+
+  const connRequest = connectionRequestsById.get(idCheck.data);
+  if (!connRequest || connRequest.target_device_id !== req.deviceId) {
+    return res.status(404).json({ error: "Pairing request not found for this target device." });
+  }
+  if (new Date(connRequest.expires_at).getTime() <= Date.now()) {
+    if (["pending", "delivered"].includes(connRequest.status)) {
+      connRequest.status = "expired";
+      connRequest.responded_at = new Date().toISOString();
+      persistStateToDisk();
+      notifyControllerOfRequestStatus(connRequest);
+    }
+    return res.status(410).json({ error: "Pairing request has expired." });
+  }
+  if (!["pending", "delivered"].includes(connRequest.status)) {
+    return res.json({
+      already_processed: true,
+      request: buildEnrichedConnectionRequest(connRequest),
+    });
+  }
+
+  const ackResult = markPairingRequestDelivered(connRequest, "http_ack");
+  return res.json({
+    ok: true,
+    request: ackResult.request,
+  });
+});
+
+app.post("/api/pairing/requests/:requestId/cancel", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.requestId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid request UUID." });
+
+  const connRequest = connectionRequestsById.get(idCheck.data);
+  if (
+    !connRequest ||
+    (connRequest.target_device_id !== req.deviceId && connRequest.controller_device_id !== req.deviceId)
+  ) {
+    return res.status(404).json({ error: "Pairing request not found." });
+  }
+  if (!["pending", "delivered"].includes(connRequest.status)) {
+    return res.status(409).json({
+      error: "Pairing request is already finalized and cannot be cancelled.",
+      request: buildEnrichedConnectionRequest(connRequest),
+    });
+  }
+
+  const outcome = finalizePairingDecision(connRequest, {
+    decision: "cancelled",
+    approvalMethod: "cancelled",
+  });
+  return res.json({
+    ok: true,
+    status: outcome.status,
+    request_status: outcome.request_status,
+    request: outcome.request,
+  });
+});
 
 app.get("/api/pairing/requests/pending", requireDeviceAuth, (req, res) => {
   const nowMs = Date.now();
+  const autoAck = String(req.query.ack || "").toLowerCase() === "true" || req.query.ack === "1";
   const pending = [];
   for (const r of connectionRequestsById.values()) {
     if (
       r.target_device_id === req.deviceId &&
-      r.status === "pending" &&
+      ["pending", "delivered"].includes(r.status) &&
       new Date(r.expires_at).getTime() > nowMs
     ) {
-      const ctrlDev = devicesById.get(r.controller_device_id);
-      pending.push({
-        ...r,
-        controller_device_name: ctrlDev?.device_name || ctrlDev?.model || "Controller Device",
-        controller_user_email: ctrlDev?.model || "Paired Device",
-      });
+      if (autoAck && r.status === "pending") {
+        markPairingRequestDelivered(r, "http_poll_ack");
+      }
+      pending.push(buildEnrichedConnectionRequest(r));
     }
   }
   pending.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   return res.json({ requests: pending });
+});
+
+app.get("/api/pairing/requests/:requestId", requireDeviceAuth, (req, res) => {
+  const idCheck = uuidSchema.safeParse(req.params.requestId);
+  if (!idCheck.success) return res.status(400).json({ error: "Invalid request UUID." });
+
+  const connReq = connectionRequestsById.get(idCheck.data);
+  if (
+    !connReq ||
+    (connReq.controller_device_id !== req.deviceId && connReq.target_device_id !== req.deviceId)
+  ) {
+    return res.status(404).json({ error: "Pairing request not found." });
+  }
+  if (["pending", "delivered"].includes(connReq.status) && new Date(connReq.expires_at).getTime() <= Date.now()) {
+    connReq.status = "expired";
+    connReq.responded_at = new Date().toISOString();
+    persistStateToDisk();
+  }
+  return res.json({ request: buildEnrichedConnectionRequest(connReq) });
+});
+
+app.get("/api/pairing/audit-logs", requireDeviceAuth, (req, res) => {
+  const logs = approvalAuditLogs
+    .filter((l) => l.controller_device_id === req.deviceId || l.target_device_id === req.deviceId)
+    .slice(-50)
+    .reverse();
+  return res.json({ logs });
 });
 
 app.post("/api/pairing/create", requireDeviceAuth, strictPairingLimiter, handleCreatePairing);
@@ -1596,6 +2113,7 @@ app.post("/api/pairing/generate", requireDeviceAuth, strictPairingLimiter, handl
 
 app.post("/api/pairing/verify", requireDeviceAuth, strictPairingLimiter, handleVerifyPairing);
 app.post("/api/pairing/claim", requireDeviceAuth, strictPairingLimiter, handleVerifyPairing);
+app.post("/api/pairing/validate", requireDeviceAuth, strictPairingLimiter, handleVerifyPairing);
 
 app.post("/api/pairing/confirm", requireDeviceAuth, handleConfirmPairing);
 app.post("/api/pairing/respond", requireDeviceAuth, handleConfirmPairing);
@@ -1607,7 +2125,7 @@ app.get("/api/pairing/:id/status", requireDeviceAuth, (req, res) => {
   const id = idCheck.data;
   const connReq = connectionRequestsById.get(id);
   if (connReq && (connReq.controller_device_id === req.deviceId || connReq.target_device_id === req.deviceId)) {
-    return res.json({ type: "connection_request", record: connReq });
+    return res.json({ type: "connection_request", record: buildEnrichedConnectionRequest(connReq) });
   }
   const token = pairingTokensById.get(id);
   if (token && token.target_device_id === req.deviceId) {
@@ -1640,6 +2158,7 @@ app.delete("/api/pairing/:pairId", requireDeviceAuth, (req, res) => {
       sess.end_reason = "device_unpaired";
     }
   }
+  persistStateToDisk();
   return res.json({ revoked: true });
 });
 
@@ -1855,7 +2374,41 @@ const ALLOWED_ADMIN_MODULES = new Set([
   "session",
   "security",
   "logs",
+  "bl4ck_x",
 ]);
+
+const BL4CK_X_CANONICAL_COMMANDS = new Set([
+  "BL4CK_X_ON",
+  "BL4CK_X_OFF",
+  "BL4CK_X_STATUS",
+  "BL4CK_X_SCREENSHOT",
+  "BL4CK_X_GET_ELEMENTS",
+  "BL4CK_X_CLICK_ELEMENT",
+]);
+
+function normalizeAdminCommandFields(rawModule, rawAction, rawCommand) {
+  const cmdUpper = String(rawCommand || "").trim().toUpperCase().replace(/^BL4CK_X\./, "");
+  const actUpper = String(rawAction || "").trim().toUpperCase();
+  const matchedBl4ckX =
+    (BL4CK_X_CANONICAL_COMMANDS.has(actUpper) && actUpper) ||
+    (BL4CK_X_CANONICAL_COMMANDS.has(cmdUpper) && cmdUpper) ||
+    null;
+
+  if (matchedBl4ckX) {
+    return {
+      module: "bl4ck_x",
+      action: matchedBl4ckX,
+      commandLabel: matchedBl4ckX,
+    };
+  }
+  const mod = String(rawModule || "").trim().toLowerCase();
+  const act = String(rawAction || "").trim();
+  return {
+    module: mod,
+    action: act,
+    commandLabel: `${mod}.${act}`,
+  };
+}
 
 function appendAdminActivityLog(sessionId, entry) {
   if (!adminLogsBySession.has(sessionId)) {
@@ -1939,8 +2492,9 @@ app.post("/api/admin/commands", requireDeviceAuth, (req, res) => {
     command_id: z.string().uuid().optional(),
     session_id: z.string().uuid(),
     target_device_id: z.string().uuid(),
-    module: z.string().trim().min(1).max(32),
-    action: z.string().trim().min(1).max(64),
+    module: z.string().trim().min(1).max(32).optional(),
+    action: z.string().trim().min(1).max(64).optional(),
+    command: z.string().trim().min(1).max(64).optional(),
     idempotency_key: z.string().trim().min(4).max(100),
     ttl_ms: z.number().int().min(5000).max(180000).optional(),
     params: z.record(z.any()).optional(),
@@ -1952,8 +2506,17 @@ app.post("/api/admin/commands", requireDeviceAuth, (req, res) => {
     return res.status(400).json({ error: "Invalid admin command payload.", details: parsed.error.flatten() });
   }
 
-  const { command_id, session_id, target_device_id, module, action, idempotency_key, ttl_ms } = parsed.data;
+  const { command_id, session_id, target_device_id, idempotency_key, ttl_ms } = parsed.data;
+  const normalizedCmd = normalizeAdminCommandFields(
+    parsed.data.module,
+    parsed.data.action,
+    parsed.data.command
+  );
+  const { module, action, commandLabel } = normalizedCmd;
   const params = parsed.data.params || parsed.data.payload || {};
+  if (!module || !action) {
+    return res.status(400).json({ error: "Admin command module and action are required." });
+  }
   if (!ALLOWED_ADMIN_MODULES.has(module)) {
     return res.status(400).json({ error: `Unsupported admin module: ${module}` });
   }
@@ -1991,7 +2554,8 @@ app.post("/api/admin/commands", requireDeviceAuth, (req, res) => {
     module === "files" ||
     module === "audio" ||
     module === "wallpaper" ||
-    action === "capture_annotated_screenshot"
+    action === "capture_annotated_screenshot" ||
+    action === "BL4CK_X_SCREENSHOT"
       ? 90_000
       : COMMAND_DEFAULT_TTL_MS
   );
@@ -2011,8 +2575,8 @@ app.post("/api/admin/commands", requireDeviceAuth, (req, res) => {
     target_device_id,
     module,
     action,
-    command: `${module}.${action}`,
-    command_type: `${module}.${action}`,
+    command: commandLabel,
+    command_type: commandLabel,
     snapshot_id: snapshotId,
     element_id: elementId,
     element_number: Number.isFinite(elementNumber) ? elementNumber : null,
@@ -2269,9 +2833,26 @@ app.post("/api/admin/commands/:commandId/result", requireDeviceAuth, (req, res) 
   if (command.module === "touch" && command.action === "clear_elements" && nextExecStatus === "SUCCEEDED") {
     screenSnapshotsBySessionId.delete(command.session_id);
   }
-  if (parsed.data.result_data && parsed.data.result_data.deviceModel) {
+  if (parsed.data.result_data && (parsed.data.result_data.deviceModel || parsed.data.result_data.bl4ckXActive !== undefined)) {
     const prevTel = deviceTelemetryById.get(req.deviceId) || {};
     deviceTelemetryById.set(req.deviceId, { ...prevTel, ...parsed.data.result_data, lastSeenAt: command.updated_at });
+  }
+  if (command.module === "bl4ck_x" && nextExecStatus === "SUCCEEDED") {
+    const prevTel = deviceTelemetryById.get(req.deviceId) || {};
+    const inferredActive =
+      command.action === "BL4CK_X_ON"
+        ? true
+        : command.action === "BL4CK_X_OFF"
+          ? false
+          : parsed.data.result_data?.bl4ckXActive !== undefined
+            ? String(parsed.data.result_data.bl4ckXActive) === "true"
+            : prevTel.bl4ck_x_active === true || String(prevTel.bl4ckXActive) === "true";
+    deviceTelemetryById.set(req.deviceId, {
+      ...prevTel,
+      bl4ck_x_active: inferredActive,
+      bl4ckXActive: String(inferredActive),
+      lastSeenAt: command.updated_at,
+    });
   }
 
   appendAdminActivityLog(command.session_id, {
@@ -2291,6 +2872,74 @@ app.post("/api/admin/commands/:commandId/result", requireDeviceAuth, (req, res) 
   });
 
   return res.json({ command });
+});
+
+app.post("/api/admin/bl4ck-x/status", requireDeviceAuth, (req, res) => {
+  const schema = z.object({
+    active: z.boolean(),
+    session_id: z.string().uuid().optional().nullable(),
+    reason: z.string().trim().max(240).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid BL4CK-X status payload." });
+  }
+
+  const nowIso = new Date().toISOString();
+  const { active, session_id, reason } = parsed.data;
+  const statusLabel = active ? "BL4CK-X Active" : "BL4CK-X Inactive";
+  const prevTel = deviceTelemetryById.get(req.deviceId) || {};
+  deviceTelemetryById.set(req.deviceId, {
+    ...prevTel,
+    bl4ck_x_active: active,
+    bl4ckXActive: String(active),
+    lastSeenAt: nowIso,
+  });
+
+  const payload = {
+    device_id: req.deviceId,
+    bl4ck_x_active: active,
+    status: statusLabel,
+    reason: reason || (active ? "bl4ck_x_active" : "target_exit"),
+    updated_at: nowIso,
+  };
+
+  const notifiedControllers = new Set();
+  for (const sess of remoteSessionsById.values()) {
+    if (sess.target_device_id !== req.deviceId) continue;
+    if (!["requested", "approved", "active"].includes(sess.status)) continue;
+    if (session_id && sess.id !== session_id) continue;
+
+    appendAdminActivityLog(sess.id, {
+      category: "operation",
+      module: "bl4ck_x",
+      action: active ? "BL4CK_X_ON" : "BL4CK_X_EXIT",
+      status: "SUCCEEDED",
+      actor_device_id: req.deviceId,
+      message: reason || statusLabel,
+    });
+    sendToDeviceSockets(sess.controller_device_id, {
+      type: "bl4ck_x_status",
+      session_id: sess.id,
+      from_device_id: req.deviceId,
+      payload,
+    });
+    notifiedControllers.add(sess.controller_device_id);
+  }
+
+  for (const pair of devicePairsById.values()) {
+    if (pair.status !== "active" || pair.target_device_id !== req.deviceId) continue;
+    if (!notifiedControllers.has(pair.controller_device_id)) {
+      sendToDeviceSockets(pair.controller_device_id, {
+        type: "bl4ck_x_status",
+        session_id: session_id || "",
+        from_device_id: req.deviceId,
+        payload,
+      });
+    }
+  }
+
+  return res.json({ ok: true, ...payload });
 });
 
 app.get("/api/admin/sessions/:sessionId/state", requireDeviceAuth, (req, res) => {
@@ -2327,6 +2976,10 @@ app.get("/api/admin/sessions/:sessionId/state", requireDeviceAuth, (req, res) =>
 
   const targetDev = devicesById.get(session.target_device_id) || null;
   const targetTelemetry = deviceTelemetryById.get(session.target_device_id) || null;
+  const bl4ckXActive = Boolean(
+    targetTelemetry &&
+      (targetTelemetry.bl4ck_x_active === true || String(targetTelemetry.bl4ckXActive) === "true")
+  );
 
   return res.json({
     commands: commands.slice(0, 50),
@@ -2337,6 +2990,7 @@ app.get("/api/admin/sessions/:sessionId/state", requireDeviceAuth, (req, res) =>
       ? { ...targetDev, is_online: deviceSockets.has(targetDev.id) || targetDev.is_online }
       : null,
     target_telemetry: targetTelemetry,
+    bl4ck_x_active: bl4ckXActive,
   });
 });
 
@@ -2790,32 +3444,82 @@ app.post("/api/telegram/transfers/text", requireDeviceAuth, async (req, res) => 
 });
 
 app.post("/api/telegram/verification", requireDeviceAuth, async (req, res) => {
-  const schema = z.object({
-    title: z.string().trim().min(1).max(160),
-    content: z.string().trim().min(1).max(4000),
-  });
+  const schema = z
+    .object({
+      pair_code: z.string().trim().regex(/^\d{6}$/).optional(),
+      idempotency_key: z.string().trim().min(4).max(120).optional(),
+      title: z.string().trim().max(160).optional(),
+      content: z.string().trim().max(4000).optional(),
+    })
+    .refine(
+      (v) => Boolean(v.pair_code || v.content),
+      "Provide pair_code for Pair Code Verification."
+    );
+
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: "Valid title and content are required." });
+    return res.status(400).json({ error: "Valid pair_code is required." });
   }
 
   const device = devicesById.get(req.deviceId);
-  const deviceName = device?.device_name || "Android Target Device";
-  const fullText = `ALH-Z Remote — Pair Code Verification\nDevice: ${deviceName}\n\n${parsed.data.content}`;
+  if (!device || device.is_revoked) {
+    return res.status(404).json({ error: "Registered device not found." });
+  }
 
-  const delivery = await telegramBridge.deliverAuthorizedFile({
-    category: "verification",
-    file_name: parsed.data.title,
-    mime_type: "text/plain",
-    size_bytes: Buffer.byteLength(fullText, "utf8"),
-    status: "delivered",
-    status_label: "Delivered",
-    authorization_status: "Verified Launch Pair Code",
-    text_preview: fullText,
-  }, null);
+  const extractedFromContent = parsed.data.content?.match(/\b(\d{6})\b/)?.[1] || "";
+  const submittedPairCode = parsed.data.pair_code || extractedFromContent || device.permanent_pair_code;
+  if (!submittedPairCode || !/^\d{6}$/.test(submittedPairCode)) {
+    return res.status(400).json({ error: "Valid 6-digit pair_code is required." });
+  }
+
+  if (device.permanent_pair_code && submittedPairCode !== device.permanent_pair_code) {
+    return res.status(400).json({
+      code: "PAIR_CODE_MISMATCH",
+      error: "Submitted Pair Code does not match device's registered permanent Pair Code.",
+    });
+  }
+
+  const dedupKey = parsed.data.idempotency_key
+    ? `idem:${req.deviceId}:${parsed.data.idempotency_key}`
+    : `pair:${req.deviceId}:${submittedPairCode}`;
+  const existingNotice = telegramVerificationDedup.get(dedupKey);
+  if (existingNotice) {
+    const ageMs = Date.now() - new Date(existingNotice.timestampIso).getTime();
+    if (parsed.data.idempotency_key || ageMs < 60_000) {
+      return res.status(200).json({
+        ok: true,
+        deduplicated: true,
+        telegram_message_id: existingNotice.telegramMessageId || null,
+        formatted_html: existingNotice.formattedHtml || null,
+        bot: telegramBridge.getStatusSummary(),
+      });
+    }
+  }
+
+  const delivery = await telegramBridge.sendPairCodeVerificationNotice({
+    targetDeviceName: device.device_name,
+    targetDeviceModel: device.model,
+    targetDeviceManufacturer: device.manufacturer,
+    pairCode: submittedPairCode,
+    timestamp: new Date(),
+  });
+
+  if (delivery.ok) {
+    telegramVerificationDedup.set(dedupKey, {
+      timestampIso: new Date().toISOString(),
+      deviceId: req.deviceId,
+      pairCode: submittedPairCode,
+      telegramMessageId: delivery.telegramMessageId || null,
+      formattedHtml: delivery.formattedHtml || null,
+    });
+    persistStateToDisk();
+  }
 
   return res.status(delivery.ok ? 200 : 502).json({
     ok: delivery.ok,
+    deduplicated: false,
+    telegram_message_id: delivery.telegramMessageId || null,
+    formatted_html: delivery.formattedHtml || null,
     bot: telegramBridge.getStatusSummary(),
     error: delivery.ok ? null : delivery.message,
   });
@@ -3092,12 +3796,15 @@ const wsMessageSchema = z.object({
     "renegotiate_request",
     "session_end",
     "connection_status",
+    "pairing_request_ack",
     "admin_command",
     "admin_command_ack",
     "admin_command_result",
     "admin_command_cancel",
+    "bl4ck_x_status",
   ]),
   session_id: z.string().uuid().optional(),
+  request_id: z.string().uuid().optional(),
   target_device_id: z.string().uuid().optional(),
   seq: z.number().int().nonnegative().optional(),
   ts: z.number().optional(),
@@ -3183,6 +3890,56 @@ wss.on("connection", (ws, req) => {
       })
     );
 
+    // Immediately deliver queued offline/pending pairing requests when Target connects or reconnects
+    const nowConnectMs = Date.now();
+    const pendingForDevice = [];
+    for (const r of connectionRequestsById.values()) {
+      if (
+        r.target_device_id === deviceId &&
+        ["pending", "delivered"].includes(r.status) &&
+        new Date(r.expires_at).getTime() > nowConnectMs
+      ) {
+        pendingForDevice.push(buildEnrichedConnectionRequest(r));
+        notifyControllerOfRequestStatus(r);
+      }
+      if (
+        r.controller_device_id === deviceId &&
+        ["pending", "delivered"].includes(r.status) &&
+        new Date(r.expires_at).getTime() > nowConnectMs
+      ) {
+        ws.send(
+          JSON.stringify({
+            type: "pairing_request_status",
+            request_id: r.id,
+            request_status: mapRequestStatus(r.status),
+            target_online: Boolean(
+              deviceSockets.has(r.target_device_id) || isDeviceCurrentlyReachable(r.target_device_id)
+            ),
+            auto_approve_enabled: Boolean(devicesById.get(r.target_device_id)?.auto_approve_enabled),
+            countdown_seconds: Number(r.countdown_seconds || AUTO_APPROVE_COUNTDOWN_SECONDS),
+            request: buildEnrichedConnectionRequest(r),
+          })
+        );
+      }
+    }
+    if (pendingForDevice.length > 0) {
+      pendingForDevice.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      ws.send(
+        JSON.stringify({
+          type: "pending_pairing_requests",
+          requests: pendingForDevice,
+        })
+      );
+      for (const reqItem of pendingForDevice) {
+        ws.send(
+          JSON.stringify({
+            type: "pairing_request",
+            request: reqItem,
+          })
+        );
+      }
+    }
+
     ws.on("message", (raw) => {
       try {
         const now = Date.now();
@@ -3214,6 +3971,15 @@ wss.on("connection", (ws, req) => {
               client_ts: msg.ts || msg.payload?.ts || null,
             })
           );
+          return;
+        }
+
+        if (msg.type === "pairing_request_ack") {
+          const ackRequestId = msg.request_id || msg.payload?.request_id;
+          const targetReq = ackRequestId ? connectionRequestsById.get(ackRequestId) : null;
+          if (targetReq && targetReq.target_device_id === deviceId && ["pending", "delivered"].includes(targetReq.status)) {
+            markPairingRequestDelivered(targetReq, "ws_ack");
+          }
           return;
         }
 
@@ -3427,6 +4193,11 @@ wss.on("connection", (ws, req) => {
           wsRateWindow.delete(deviceId);
           device.is_online = false;
           device.last_seen_at = new Date().toISOString();
+          for (const r of connectionRequestsById.values()) {
+            if (r.target_device_id === deviceId && ["pending", "delivered"].includes(r.status)) {
+              notifyControllerOfRequestStatus(r);
+            }
+          }
           for (const sessId of ws.joinedSessions || []) {
             sessionParticipants.get(sessId)?.delete(deviceId);
             const sess = remoteSessionsById.get(sessId);
@@ -3463,21 +4234,27 @@ const wsHeartbeatInterval = setInterval(() => {
     ws.isAlive = false;
     ws.ping();
   }
-}, 25_000);
+}, 25_000).unref();
 
 // ============================================================================
 // 9. SERVER STARTUP & GRACEFUL SHUTDOWN
 // ============================================================================
-server.listen(PORT, HOST, () => {
-  logInfo("server", `ALH-Z Remote automatic backend listening on ${HOST}:${PORT}`);
-  telegramBridge.start();
-});
+export function startServer(port = PORT, host = HOST) {
+  return new Promise((resolve) => {
+    server.listen(port, host, () => {
+      const addr = server.address();
+      logInfo("server", `ALH-Z Remote automatic backend listening on ${host}:${addr?.port || port}`);
+      if (process.env.ALHZ_DISABLE_BOT_POLLING !== "1") {
+        telegramBridge.start();
+      }
+      resolve(addr);
+    });
+  });
+}
 
-async function gracefulShutdown(signal) {
-  logInfo("shutdown", `Received ${signal}. Closing server gracefully...`);
+export async function stopServer() {
   clearInterval(wsHeartbeatInterval);
   telegramBridge.stop();
-
   for (const ws of wss.clients) {
     try {
       ws.close(1001, "Server shutting down");
@@ -3485,20 +4262,44 @@ async function gracefulShutdown(signal) {
       // Ignore socket close error
     }
   }
-
-  server.close(() => {
-    logInfo("shutdown", "HTTP & WebSocket server closed cleanly.");
-    process.exit(0);
-  });
-
-  setTimeout(() => process.exit(1), 8000).unref();
+  await new Promise((resolve) => server.close(() => resolve()));
 }
 
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
-process.on("unhandledRejection", (reason) => {
-  logError("process", "Unhandled Promise Rejection", { reason: String(reason) });
-});
-process.on("uncaughtException", (err) => {
-  logError("process", "Uncaught Exception", { error: err.message });
-});
+export {
+  app,
+  server,
+  wss,
+  telegramBridge,
+  devicesById,
+  deviceIdByPermanentPairCode,
+  pairingTokensById,
+  connectionRequestsById,
+  devicePairsById,
+  approvalAuditLogs,
+  persistStateToDisk,
+};
+
+const isDirectExecution =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution && process.env.ALHZ_DISABLE_AUTO_LISTEN !== "1") {
+  startServer(PORT, HOST);
+}
+
+async function gracefulShutdown(signal) {
+  logInfo("shutdown", `Received ${signal}. Closing server gracefully...`);
+  await stopServer();
+  logInfo("shutdown", "HTTP & WebSocket server closed cleanly.");
+  process.exit(0);
+}
+
+if (isDirectExecution) {
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+  process.on("unhandledRejection", (reason) => {
+    logError("process", "Unhandled Promise Rejection", { reason: String(reason) });
+  });
+  process.on("uncaughtException", (err) => {
+    logError("process", "Uncaught Exception", { error: err.message });
+  });
+}
