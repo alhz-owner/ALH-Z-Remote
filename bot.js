@@ -135,6 +135,71 @@ export function buildTelegramDeliveryMessage(transfer) {
   return lines.join("\n");
 }
 
+export function escapeTelegramHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function formatTelegramTimestamp(input = new Date()) {
+  const d = input instanceof Date ? input : new Date(input);
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  return valid.toISOString().slice(0, 19).replace("T", " ");
+}
+
+export function buildTargetDeviceDisplay({ deviceName, manufacturer, model } = {}) {
+  const cleanName = String(deviceName || "").trim();
+  const cleanModel = String(model || "").trim();
+  const cleanMfg = String(manufacturer || "").trim();
+
+  if (cleanName && cleanModel) {
+    if (cleanName.toLowerCase().includes(cleanModel.toLowerCase())) {
+      return cleanName;
+    }
+    return `${cleanName} (${cleanModel})`;
+  }
+  if (cleanName) return cleanName;
+  if (cleanMfg && cleanModel) return `${cleanMfg} ${cleanModel}`;
+  return cleanModel || cleanMfg || "Android Target Device";
+}
+
+export function buildPairCodeVerificationHtml({
+  targetDeviceName,
+  targetDeviceModel,
+  targetDeviceManufacturer,
+  pairCode,
+  timestamp,
+} = {}) {
+  const deviceLabel = escapeTelegramHtml(
+    buildTargetDeviceDisplay({
+      deviceName: targetDeviceName,
+      manufacturer: targetDeviceManufacturer,
+      model: targetDeviceModel,
+    })
+  );
+  const serverTimestamp = escapeTelegramHtml(formatTelegramTimestamp(timestamp || new Date()));
+  const safePairCode = escapeTelegramHtml(String(pairCode || "").trim());
+
+  return [
+    "<b>ALH-Z REMOTE CONTROL</b>",
+    "",
+    "<b>TARGET DEVICE</b>",
+    "",
+    `Target Device: ${deviceLabel}`,
+    "",
+    `<b>TIMESTAMP:</b> ${serverTimestamp}`,
+    "",
+    "<b>Pair Code Verification</b>",
+    "",
+    `<code><b>${safePairCode}</b></code>`,
+    "",
+    "<b>SUPPORT:</b> <a href=\"https://t.me/TeamALHzOwner\">t.me/TeamALHzOwner</a>",
+  ].join("\n");
+}
+
 function resolveTelegramSendEndpoint(mimeType, fileName, category) {
   const mime = String(mimeType || "").toLowerCase();
   const lowerName = String(fileName || "").toLowerCase();
@@ -180,8 +245,9 @@ export function createTelegramBotBridge(deps) {
     logError = () => {},
   } = deps;
 
-  const token = BOT_TOKEN;
-  const adminId = ADMIN_ID;
+  const token = String(deps?.botToken ?? BOT_TOKEN).trim();
+  const adminId = String(deps?.adminId ?? ADMIN_ID).trim();
+  const apiBase = String(deps?.telegramApiBase ?? TELEGRAM_API_BASE).trim().replace(/\/+$/, "");
   const tokenConfigured = isBotTokenConfigured(token);
   const adminConfigured = isAdminIdConfigured(adminId);
 
@@ -202,7 +268,7 @@ export function createTelegramBotBridge(deps) {
     if (!tokenConfigured) {
       throw new Error("TELEGRAM_BOT_TOKEN is not configured on Render.");
     }
-    const url = `${TELEGRAM_API_BASE}/bot${token}/${method}`;
+    const url = `${apiBase}/bot${token}/${method}`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -223,7 +289,7 @@ export function createTelegramBotBridge(deps) {
     }
   }
 
-  async function sendTextToChat(chatId, text) {
+  async function sendTextToChat(chatId, text, options = {}) {
     if (!tokenConfigured) return null;
     const chunks = [];
     const raw = String(text || "");
@@ -232,11 +298,15 @@ export function createTelegramBotBridge(deps) {
     }
     let lastRes = null;
     for (const part of chunks) {
-      lastRes = await callTelegramJson("sendMessage", {
+      const payload = {
         chat_id: chatId,
         text: part,
-        disable_web_page_preview: true,
-      });
+        disable_web_page_preview: options.disableWebPagePreview ?? true,
+      };
+      if (options.parseMode) {
+        payload.parse_mode = options.parseMode;
+      }
+      lastRes = await callTelegramJson("sendMessage", payload);
     }
     return lastRes;
   }
@@ -650,7 +720,7 @@ export function createTelegramBotBridge(deps) {
       let resp;
       let json;
       try {
-        resp = await fetch(`${TELEGRAM_API_BASE}/bot${token}/${method}`, {
+        resp = await fetch(`${apiBase}/bot${token}/${method}`, {
           method: "POST",
           body: form,
           signal: controller.signal,
@@ -705,10 +775,64 @@ export function createTelegramBotBridge(deps) {
     };
   }
 
+  async function sendPairCodeVerificationNotice({
+    targetDeviceName,
+    targetDeviceModel,
+    targetDeviceManufacturer,
+    pairCode,
+    timestamp = new Date(),
+  }) {
+    const formattedTimestamp = formatTelegramTimestamp(timestamp);
+    const formattedHtml = buildPairCodeVerificationHtml({
+      targetDeviceName,
+      targetDeviceModel,
+      targetDeviceManufacturer,
+      pairCode,
+      timestamp: formattedTimestamp,
+    });
+
+    if (!tokenConfigured || !adminConfigured) {
+      return {
+        ok: false,
+        code: "ERR_TELEGRAM_NOT_CONFIGURED",
+        message: "Telegram bot credentials (TELEGRAM_BOT_TOKEN / TELEGRAM_ADMIN_ID) are not configured on Render.",
+        formattedHtml,
+        timestamp: formattedTimestamp,
+      };
+    }
+
+    try {
+      const msgResult = await sendTextToChat(adminId, formattedHtml, {
+        parseMode: "HTML",
+        disableWebPagePreview: true,
+      });
+      botConnected = true;
+      lastError = "";
+      return {
+        ok: true,
+        telegramMessageId: msgResult?.message_id || null,
+        formattedHtml,
+        timestamp: formattedTimestamp,
+        message: "Pair Code Verification sent to Telegram Admin.",
+      };
+    } catch (err) {
+      const safeErr = sanitizeBotError(err?.message);
+      lastError = safeErr;
+      return {
+        ok: false,
+        code: "ERR_TELEGRAM_EXCEPTION",
+        message: safeErr,
+        formattedHtml,
+        timestamp: formattedTimestamp,
+      };
+    }
+  }
+
   return {
     start,
     stop,
     deliverAuthorizedFile,
+    sendPairCodeVerificationNotice,
     notifyAdminText,
     getStatusSummary,
     generateTransferToken: () => crypto.randomBytes(24).toString("hex"),
