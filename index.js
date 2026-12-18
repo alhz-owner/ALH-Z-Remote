@@ -100,7 +100,48 @@ const adminCommandIdempotency = new Map(); // sessionId:key -> commandId
 const adminLogsBySession = new Map(); // sessionId -> logEntry[]
 const adminSharedFilesById = new Map(); // fileId -> { id, session_id, sender_device_id, name, mime_type, size_bytes, content_base64, created_at }
 const deviceTelemetryById = new Map(); // deviceId -> latest heartbeat telemetry object
+const bl4ckXConfigByDeviceId = new Map(); // deviceId -> { bl4ck_x_active, overlay_text, updated_at, updated_by_device_id }
 const screenSnapshotsBySessionId = new Map(); // sessionId -> latest annotated snapshot + elements
+
+const BL4CK_X_DEFAULT_OVERLAY_TEXT = "BL4CK-X Active";
+const BL4CK_X_MAX_OVERLAY_TEXT_LENGTH = 160;
+
+function sanitizeBl4ckXOverlayText(raw, fallback = BL4CK_X_DEFAULT_OVERLAY_TEXT) {
+  const stripped = String(raw ?? "")
+    .replace(/<[^>]*>/g, "")
+    .replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .join("\n")
+    .trim();
+  if (!stripped) return fallback;
+  return stripped.length > BL4CK_X_MAX_OVERLAY_TEXT_LENGTH
+    ? stripped.slice(0, BL4CK_X_MAX_OVERLAY_TEXT_LENGTH).trimEnd()
+    : stripped;
+}
+
+function upsertBl4ckXConfig(deviceId, patch = {}) {
+  const prev = bl4ckXConfigByDeviceId.get(deviceId) || {
+    device_id: deviceId,
+    bl4ck_x_active: false,
+    overlay_text: BL4CK_X_DEFAULT_OVERLAY_TEXT,
+    updated_at: new Date().toISOString(),
+  };
+  const next = {
+    ...prev,
+    ...patch,
+    device_id: deviceId,
+    overlay_text: sanitizeBl4ckXOverlayText(
+      patch.overlay_text !== undefined ? patch.overlay_text : prev.overlay_text,
+      prev.overlay_text || BL4CK_X_DEFAULT_OVERLAY_TEXT
+    ),
+    updated_at: patch.updated_at || new Date().toISOString(),
+  };
+  bl4ckXConfigByDeviceId.set(deviceId, next);
+  return next;
+}
 
 const approvalAuditLogs = []; // Audit trail entries for pairing/approval events
 const telegramVerificationDedup = new Map(); // dedupKey -> { timestampIso, deviceId, pairCode, telegramMessageId }
@@ -196,10 +237,24 @@ function loadPersistentStateFromDisk() {
         }
       }
     }
+    if (Array.isArray(state.bl4ckXConfigs)) {
+      for (const cfg of state.bl4ckXConfigs) {
+        if (cfg?.device_id) {
+          bl4ckXConfigByDeviceId.set(cfg.device_id, {
+            device_id: cfg.device_id,
+            bl4ck_x_active: Boolean(cfg.bl4ck_x_active),
+            overlay_text: sanitizeBl4ckXOverlayText(cfg.overlay_text),
+            updated_at: cfg.updated_at || new Date().toISOString(),
+            updated_by_device_id: cfg.updated_by_device_id || "",
+          });
+        }
+      }
+    }
     logInfo("state_store", "Loaded persistent pairing & approval state", {
       devices: devicesById.size,
       requests: connectionRequestsById.size,
       pairs: devicePairsById.size,
+      bl4ckXConfigs: bl4ckXConfigByDeviceId.size,
     });
   } catch (err) {
     logError("state_store", "Failed to load persistent state", { error: err?.message });
@@ -231,6 +286,7 @@ function persistStateToDisk() {
       telegramVerificationDedup: [...telegramVerificationDedup.entries()]
         .slice(-200)
         .map(([key, value]) => ({ key, value })),
+      bl4ckXConfigs: [...bl4ckXConfigByDeviceId.values()],
       saved_at: new Date().toISOString(),
     };
     const tmpPath = `${STATE_STORE_PATH}.tmp`;
@@ -2381,6 +2437,7 @@ const BL4CK_X_CANONICAL_COMMANDS = new Set([
   "BL4CK_X_ON",
   "BL4CK_X_OFF",
   "BL4CK_X_STATUS",
+  "BL4CK_X_UPDATE_TEXT",
   "BL4CK_X_SCREENSHOT",
   "BL4CK_X_GET_ELEMENTS",
   "BL4CK_X_CLICK_ELEMENT",
@@ -2513,7 +2570,7 @@ app.post("/api/admin/commands", requireDeviceAuth, (req, res) => {
     parsed.data.command
   );
   const { module, action, commandLabel } = normalizedCmd;
-  const params = parsed.data.params || parsed.data.payload || {};
+  const params = { ...(parsed.data.params || parsed.data.payload || {}) };
   if (!module || !action) {
     return res.status(400).json({ error: "Admin command module and action are required." });
   }
@@ -2530,6 +2587,35 @@ app.post("/api/admin/commands", requireDeviceAuth, (req, res) => {
   }
   if (!findActivePair(req.deviceId, target_device_id)) {
     return res.status(403).json({ error: "Devices are not actively paired." });
+  }
+
+  if (module === "bl4ck_x") {
+    const rawOverlayText = params.overlayText ?? params.text ?? params.overlay_text;
+    if (action === "BL4CK_X_UPDATE_TEXT") {
+      const cleanedText = sanitizeBl4ckXOverlayText(rawOverlayText, "");
+      if (!cleanedText) {
+        return res.status(400).json({
+          error: "Custom display text cannot be empty.",
+          error_code: "ERR_INVALID_TEXT",
+        });
+      }
+      params.overlayText = cleanedText;
+      upsertBl4ckXConfig(target_device_id, {
+        overlay_text: cleanedText,
+        updated_by_device_id: req.deviceId,
+      });
+      persistStateToDisk();
+    } else if (action === "BL4CK_X_ON" && rawOverlayText !== undefined) {
+      const cleanedText = sanitizeBl4ckXOverlayText(rawOverlayText, "");
+      if (cleanedText) {
+        params.overlayText = cleanedText;
+        upsertBl4ckXConfig(target_device_id, {
+          overlay_text: cleanedText,
+          updated_by_device_id: req.deviceId,
+        });
+        persistStateToDisk();
+      }
+    }
   }
 
   // Idempotency protection by session + key OR explicit command_id
@@ -2839,6 +2925,7 @@ app.post("/api/admin/commands/:commandId/result", requireDeviceAuth, (req, res) 
   }
   if (command.module === "bl4ck_x" && nextExecStatus === "SUCCEEDED") {
     const prevTel = deviceTelemetryById.get(req.deviceId) || {};
+    const prevCfg = bl4ckXConfigByDeviceId.get(req.deviceId);
     const inferredActive =
       command.action === "BL4CK_X_ON"
         ? true
@@ -2846,11 +2933,22 @@ app.post("/api/admin/commands/:commandId/result", requireDeviceAuth, (req, res) 
           ? false
           : parsed.data.result_data?.bl4ckXActive !== undefined
             ? String(parsed.data.result_data.bl4ckXActive) === "true"
-            : prevTel.bl4ck_x_active === true || String(prevTel.bl4ckXActive) === "true";
+            : prevCfg?.bl4ck_x_active ?? (prevTel.bl4ck_x_active === true || String(prevTel.bl4ckXActive) === "true");
+    const confirmedOverlayText = parsed.data.result_data?.bl4ckXOverlayText
+      ? sanitizeBl4ckXOverlayText(parsed.data.result_data.bl4ckXOverlayText, prevCfg?.overlay_text || BL4CK_X_DEFAULT_OVERLAY_TEXT)
+      : prevCfg?.overlay_text || BL4CK_X_DEFAULT_OVERLAY_TEXT;
+    upsertBl4ckXConfig(req.deviceId, {
+      bl4ck_x_active: inferredActive,
+      overlay_text: confirmedOverlayText,
+      updated_at: command.updated_at,
+    });
+    persistStateToDisk();
     deviceTelemetryById.set(req.deviceId, {
       ...prevTel,
       bl4ck_x_active: inferredActive,
       bl4ckXActive: String(inferredActive),
+      bl4ck_x_overlay_text: confirmedOverlayText,
+      bl4ckXOverlayText: confirmedOverlayText,
       lastSeenAt: command.updated_at,
     });
   }
@@ -2879,6 +2977,8 @@ app.post("/api/admin/bl4ck-x/status", requireDeviceAuth, (req, res) => {
     active: z.boolean(),
     session_id: z.string().uuid().optional().nullable(),
     reason: z.string().trim().max(240).optional(),
+    overlay_text: z.string().max(320).optional().nullable(),
+    overlayText: z.string().max(320).optional().nullable(),
   });
   const parsed = schema.safeParse(req.body || {});
   if (!parsed.success) {
@@ -2887,18 +2987,36 @@ app.post("/api/admin/bl4ck-x/status", requireDeviceAuth, (req, res) => {
 
   const nowIso = new Date().toISOString();
   const { active, session_id, reason } = parsed.data;
+  const rawOverlay = parsed.data.overlay_text ?? parsed.data.overlayText;
+  const existingCfg = bl4ckXConfigByDeviceId.get(req.deviceId);
+  const nextOverlayText =
+    rawOverlay != null && String(rawOverlay).trim().length > 0
+      ? sanitizeBl4ckXOverlayText(rawOverlay, existingCfg?.overlay_text || BL4CK_X_DEFAULT_OVERLAY_TEXT)
+      : existingCfg?.overlay_text || BL4CK_X_DEFAULT_OVERLAY_TEXT;
+
+  upsertBl4ckXConfig(req.deviceId, {
+    bl4ck_x_active: active,
+    overlay_text: nextOverlayText,
+    updated_at: nowIso,
+  });
+  persistStateToDisk();
+
   const statusLabel = active ? "BL4CK-X Active" : "BL4CK-X Inactive";
   const prevTel = deviceTelemetryById.get(req.deviceId) || {};
   deviceTelemetryById.set(req.deviceId, {
     ...prevTel,
     bl4ck_x_active: active,
     bl4ckXActive: String(active),
+    bl4ck_x_overlay_text: nextOverlayText,
+    bl4ckXOverlayText: nextOverlayText,
     lastSeenAt: nowIso,
   });
 
   const payload = {
     device_id: req.deviceId,
     bl4ck_x_active: active,
+    overlay_text: nextOverlayText,
+    bl4ck_x_overlay_text: nextOverlayText,
     status: statusLabel,
     reason: reason || (active ? "bl4ck_x_active" : "target_exit"),
     updated_at: nowIso,
@@ -2976,9 +3094,15 @@ app.get("/api/admin/sessions/:sessionId/state", requireDeviceAuth, (req, res) =>
 
   const targetDev = devicesById.get(session.target_device_id) || null;
   const targetTelemetry = deviceTelemetryById.get(session.target_device_id) || null;
+  const bl4ckXCfg = bl4ckXConfigByDeviceId.get(session.target_device_id) || null;
   const bl4ckXActive = Boolean(
-    targetTelemetry &&
-      (targetTelemetry.bl4ck_x_active === true || String(targetTelemetry.bl4ckXActive) === "true")
+    bl4ckXCfg?.bl4ck_x_active ??
+      (targetTelemetry &&
+        (targetTelemetry.bl4ck_x_active === true || String(targetTelemetry.bl4ckXActive) === "true"))
+  );
+  const bl4ckXOverlayText = sanitizeBl4ckXOverlayText(
+    bl4ckXCfg?.overlay_text || targetTelemetry?.bl4ck_x_overlay_text || targetTelemetry?.bl4ckXOverlayText,
+    BL4CK_X_DEFAULT_OVERLAY_TEXT
   );
 
   return res.json({
@@ -2991,6 +3115,7 @@ app.get("/api/admin/sessions/:sessionId/state", requireDeviceAuth, (req, res) =>
       : null,
     target_telemetry: targetTelemetry,
     bl4ck_x_active: bl4ckXActive,
+    bl4ck_x_overlay_text: bl4ckXOverlayText,
   });
 });
 
@@ -3940,6 +4065,49 @@ wss.on("connection", (ws, req) => {
       }
     }
 
+    // Reconnect Sync: push latest persisted BL4CK-X configuration/status & pending commands on socket connect
+    for (const sess of remoteSessionsById.values()) {
+      if (!["requested", "approved", "active"].includes(sess.status)) continue;
+      if (sess.controller_device_id !== deviceId && sess.target_device_id !== deviceId) continue;
+      const cfg = bl4ckXConfigByDeviceId.get(sess.target_device_id);
+      if (cfg) {
+        ws.send(
+          JSON.stringify({
+            type: "bl4ck_x_status",
+            session_id: sess.id,
+            from_device_id: sess.target_device_id,
+            payload: {
+              device_id: sess.target_device_id,
+              bl4ck_x_active: Boolean(cfg.bl4ck_x_active),
+              overlay_text: cfg.overlay_text,
+              bl4ck_x_overlay_text: cfg.overlay_text,
+              status: cfg.bl4ck_x_active ? "BL4CK-X Active" : "BL4CK-X Inactive",
+              reason: "reconnect_sync",
+              updated_at: cfg.updated_at,
+            },
+          })
+        );
+      }
+    }
+    for (const cmd of adminCommandsById.values()) {
+      if (cmd.target_device_id !== deviceId) continue;
+      if (expireStaleCommandIfNeeded(cmd, nowConnectMs)) continue;
+      if (["CREATED", "QUEUED", "SENT", "DELIVERED"].includes(cmd.execution_status)) {
+        if (!cmd.sent_at) cmd.sent_at = new Date(nowConnectMs).toISOString();
+        cmd.execution_status = "SENT";
+        cmd.status = "sent";
+        cmd.updated_at = new Date(nowConnectMs).toISOString();
+        ws.send(
+          JSON.stringify({
+            type: "admin_command",
+            session_id: cmd.session_id,
+            from_device_id: cmd.controller_device_id,
+            payload: cmd,
+          })
+        );
+      }
+    }
+
     ws.on("message", (raw) => {
       try {
         const now = Date.now();
@@ -4152,6 +4320,26 @@ wss.on("connection", (ws, req) => {
                 existing.executed_at = nowIso;
               }
               existing.updated_at = nowIso;
+              if (existing.module === "bl4ck_x" && nextExec === "SUCCEEDED") {
+                const prevCfg = bl4ckXConfigByDeviceId.get(deviceId);
+                const inferredActive =
+                  existing.action === "BL4CK_X_ON"
+                    ? true
+                    : existing.action === "BL4CK_X_OFF"
+                      ? false
+                      : existing.result_data?.bl4ckXActive !== undefined
+                        ? String(existing.result_data.bl4ckXActive) === "true"
+                        : Boolean(prevCfg?.bl4ck_x_active);
+                const confirmedOverlayText = existing.result_data?.bl4ckXOverlayText
+                  ? sanitizeBl4ckXOverlayText(existing.result_data.bl4ckXOverlayText, prevCfg?.overlay_text || BL4CK_X_DEFAULT_OVERLAY_TEXT)
+                  : prevCfg?.overlay_text || BL4CK_X_DEFAULT_OVERLAY_TEXT;
+                upsertBl4ckXConfig(deviceId, {
+                  bl4ck_x_active: inferredActive,
+                  overlay_text: confirmedOverlayText,
+                  updated_at: nowIso,
+                });
+                persistStateToDisk();
+              }
             }
           }
         } else if (msg.type === "session_end") {
